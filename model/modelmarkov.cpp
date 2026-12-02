@@ -250,7 +250,8 @@ string ModelMarkov::getName() {
         StateFreqType default_freq;
         getDNAModelInfo(name, full_name, rate_type, default_freq);
         // Keep +FQ when a bare model name would select unequal frequencies.
-        if (default_freq == FREQ_ESTIMATE)
+        if (default_freq == FREQ_ESTIMATE ||
+            (name.size() == 6 && name.find_first_not_of("0123456789") == string::npos))
             return name + "+FQ";
     }
     return name + freqTypeString(freq, seq_type, false);
