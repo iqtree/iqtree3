@@ -225,13 +225,24 @@ void generateRandomTree(Params &params)
     if (!params.user_file) {
         outError("Please specify an output tree file name");
     }
+    if (params.sub_size < 3) {
+        outError(ERR_FEW_TAXA);
+    }
     if (params.tree_gen == CIRCULAR_SPLIT_GRAPH || params.tree_gen == TAXA_SET) {
         // These modes manage their own output files.
         generateRandomTree(params, cout);
         return;
     }
-    if (MPIHelper::getInstance().isMaster() && fileExists(params.user_file) && !params.ignore_checkpoint) {
-        outError(string(params.user_file) + " exists. Use `-redo` option if you want to overwrite it.");
+    if (MPIHelper::getInstance().isMaster() && !params.ignore_checkpoint) {
+        if (fileExists(params.user_file)) {
+            outError(string(params.user_file) + " exists. Use `-redo` option if you want to overwrite it.");
+        }
+        if (params.num_zero_len) {
+            string collapsed_file = string(params.user_file) + ".collapsed";
+            if (fileExists(collapsed_file)) {
+                outError(collapsed_file + " exists. Use `-redo` option if you want to overwrite it.");
+            }
+        }
     }
     try {
         ofstream out(params.user_file);
@@ -295,6 +306,9 @@ void generateRandomTree(Params &params, ostream &out)
                 string str = params.user_file;
                 str += ".collapsed";
                 out2.open(str.c_str());
+                if (!out2.is_open()) {
+                    outError(ERR_WRITE_OUTPUT, str.c_str());
+                }
             }
             for (int i = 0; i < params.repeated_time; i++) {
                 MExtTree mtree;
