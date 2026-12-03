@@ -674,6 +674,7 @@ double RateFree::optimizeWithEM() {
     // sort the rates in increasing order
     if (sorted_rates) {
         quicksort(rates, 0, ncategory-1, prop);
+        phylo_tree->clearAllPartialLH();
     }
     
     // deattach memory
