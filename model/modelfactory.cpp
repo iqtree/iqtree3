@@ -642,6 +642,8 @@ ModelFactory::ModelFactory(Params &params, string &model_name, PhyloTree *tree, 
 //        fused_mix_rate &= model->isMixture() && site_rate->getNRate() > 1;
     } else if (!tree->aln->isSSM()) {
         // site-specific frequency model (aka PMSF)
+        if (rate_str.find("+ASC") != string::npos)
+            outError("Ascertainment bias correction (+ASC) is not supported with site-specific frequencies (PMSF).");
         if (model_str == "JC" || model_str == "POISSON")
             outError("JC is not suitable for site-specific model");
         model = new ModelSet(model_str.c_str(), tree);
