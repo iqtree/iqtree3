@@ -5,6 +5,10 @@
  *      Author: minh
  */
 
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
 #include "tree/phylotree.h"
 #include "ratefree.h"
 #include "rateinvar.h"
@@ -536,30 +540,10 @@ double RateFree::optimizeWithEM() {
     model_fac->site_rate = site_rate;
     tree->model_factory = model_fac;
     tree->setParams(phylo_tree->params);
-    double old_score = 0.0;
+    double score = phylo_tree->computePatternLhCat(WSL_RATECAT);
+    std::vector<double> previous_rates(nmix), previous_prop(nmix);
     // EM algorithm loop described in Wang, Li, Susko, and Roger (2008)
-    for (int step = 0; step < ncategory; step++) {
-        // first compute _pattern_lh_cat
-        double score;
-        score = phylo_tree->computePatternLhCat(WSL_RATECAT);
-        if (score > 0.0) {
-            phylo_tree->printTree(cout, WT_BR_LEN+WT_NEWLINE);
-            writeInfo(cout);
-        }
-        ASSERT(score < 0);
-        
-        if (step > 0) {
-            if (score <= old_score-0.1) {
-                phylo_tree->printTree(cout, WT_BR_LEN+WT_NEWLINE);
-                writeInfo(cout);
-                cout << "Partition " << phylo_tree->aln->name << endl;
-                cout << "score: " << score << "  old_score: " << old_score << endl;
-            }
-            ASSERT(score > old_score-0.1);
-        }
-        old_score = score;
-        
-                
+    for (int step = 0; step < ncategory && std::isfinite(score); step++) {
         // E-step
         // decoupled weights (prop) from _pattern_lh_cat to obtain L_ci and compute pattern likelihood L_i
         memset(new_prop, 0, nmix*sizeof(double));
@@ -569,8 +553,11 @@ double RateFree::optimizeWithEM() {
             for (c = 0; c < nmix; c++) {
                 lk_ptn += this_lk_cat[c];
             }
-            ASSERT(lk_ptn != 0.0);
+            if (!std::isfinite(lk_ptn) || lk_ptn <= 0.0)
+                break;
             lk_ptn = phylo_tree->ptn_freq[ptn] / lk_ptn;
+            if (!std::isfinite(lk_ptn))
+                break;
             
             // transform _pattern_lh_cat into posterior probabilities of each category
             for (c = 0; c < nmix; c++) {
@@ -579,14 +566,21 @@ double RateFree::optimizeWithEM() {
             }
         }
         
+        if (ptn != nptn)
+            break;
+
         // M-step, update weights according to (*)
         int maxpropid = 0;
         double new_pinvar = 0.0;
         for (c = 0; c < nmix; c++) {
             new_prop[c] = new_prop[c] / phylo_tree->getAlnNSite();
+            if (!std::isfinite(new_prop[c]))
+                break;
             if (new_prop[c] > new_prop[maxpropid])
                 maxpropid = c;
         }
+        if (c != nmix)
+            break;
         // regularize prop
         bool zero_prop = false;
         for (c = 0; c < nmix; c++) {
@@ -598,6 +592,10 @@ double RateFree::optimizeWithEM() {
         }
         // break if some probabilities too small
         if (zero_prop) break;
+
+        std::copy(rates, rates + nmix, previous_rates.begin());
+        std::copy(prop, prop + nmix, previous_prop.begin());
+        const double previous_pinvar = getPInvar();
 
         bool converged = true;
         double sum_prop = 0.0;
@@ -658,6 +656,18 @@ double RateFree::optimizeWithEM() {
         }
         
         phylo_tree->clearAllPartialLH();
+        const double next_score = phylo_tree->computePatternLhCat(WSL_RATECAT);
+        if (!std::isfinite(next_score) || next_score < score) {
+            std::copy(previous_rates.begin(), previous_rates.end(), rates);
+            std::copy(previous_prop.begin(), previous_prop.end(), prop);
+            if (getPInvar() != previous_pinvar) {
+                setPInvar(previous_pinvar);
+                phylo_tree->computePtnInvar();
+            }
+            phylo_tree->clearAllPartialLH();
+            break;
+        }
+        score = next_score;
         if (converged) break;
     }
     
