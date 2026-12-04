@@ -208,7 +208,7 @@ void PhyloTree::restoreCheckpoint() {
 //                outError("Sequence name " + taxname[i] + " mismatched from checkpoint");
 //    }    
     string newick;
-    if (CKP_RESTORE(newick)) {
+    if (CKP_RESTORE_STRING(newick)) {
         PhyloTree::readTreeString(newick);
     }
     endCheckpoint();
