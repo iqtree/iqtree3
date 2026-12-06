@@ -225,9 +225,30 @@ void generateRandomTree(Params &params)
     if (!params.user_file) {
         outError("Please specify an output tree file name");
     }
+    if (params.sub_size < 3) {
+        outError(ERR_FEW_TAXA);
+    }
+    if (params.tree_gen == CIRCULAR_SPLIT_GRAPH || params.tree_gen == TAXA_SET) {
+        // These modes manage their own output files.
+        generateRandomTree(params, cout);
+        return;
+    }
+    if (MPIHelper::getInstance().isMaster() && !params.ignore_checkpoint) {
+        if (fileExists(params.user_file)) {
+            outError(string(params.user_file) + " exists. Use `-redo` option if you want to overwrite it.");
+        }
+        if (params.num_zero_len) {
+            string collapsed_file = string(params.user_file) + ".collapsed";
+            if (fileExists(collapsed_file)) {
+                outError(collapsed_file + " exists. Use `-redo` option if you want to overwrite it.");
+            }
+        }
+    }
     try {
-        ofstream out;
-        out.open(params.user_file);
+        ofstream out(params.user_file);
+        if (!out.is_open()) {
+            outError(ERR_WRITE_OUTPUT, params.user_file);
+        }
         generateRandomTree(params, out);
         out.close();
     } catch (ios::failure) {
@@ -252,13 +273,6 @@ void generateRandomTree(Params &params, ostream &out)
 
         if (params.tree_gen == YULE_HARDING || params.tree_gen == CATERPILLAR ||
             params.tree_gen == BALANCED || params.tree_gen == UNIFORM || params.tree_gen == STAR_TREE || params.tree_gen == BIRTH_DEATH) {
-            if (MPIHelper::getInstance().isMaster() && fileExists(params.user_file) && !params.ignore_checkpoint)
-            {
-                string tmp_str(params.user_file);
-                outError(tmp_str + " exists. Use `-redo` option if you want to overwrite it.");
-            }
-            // ofstream out;
-            // out.open(params.user_file);
             MTree itree;
 
             if (params.second_tree) {
@@ -292,6 +306,9 @@ void generateRandomTree(Params &params, ostream &out)
                 string str = params.user_file;
                 str += ".collapsed";
                 out2.open(str.c_str());
+                if (!out2.is_open()) {
+                    outError(ERR_WRITE_OUTPUT, str.c_str());
+                }
             }
             for (int i = 0; i < params.repeated_time; i++) {
                 MExtTree mtree;
