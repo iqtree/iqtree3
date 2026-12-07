@@ -4241,13 +4241,10 @@ void PartitionFinder::retreiveAnsFrChkpt(vector<pair<int,double> >& jobs, int jo
                     cout << endl;
                 }
 
+                if (cur_pair.score < inf_score)
+                    better_pairs.insertPair(cur_pair);
                 if (params->marginal_lh_aic) {
-                    //cur_pair.distance = closest_pairs[pair].distance;
-                    //cur_pair.score_bic = computeInformationScore(lhnew, dfnew, ssize, MTC_BIC);
                     sorted_pairs.insertPair(cur_pair);
-                } else if (params->partition_merge == MERGE_GREEDY) {
-                    if (cur_pair.score < inf_score)
-                        better_pairs.insertPair(cur_pair);
                 }
 
                 to_delete.push_back(1);
