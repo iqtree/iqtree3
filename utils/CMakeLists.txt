@@ -20,7 +20,9 @@ if (USE_MUTSEL STREQUAL "ON")
     add_dependencies(utils mutsel)
     target_link_libraries(utils "${MUTSEL_RUST_LIB_PATH}")
     if (WIN32)
-        target_link_libraries(utils ntdll userenv bcrypt ws2_32)
+        # NOTE: synchronization is required by the Rust standard library from Rust 1.100
+        # (it provides WaitOnAddress, WakeByAddressSingle, and WakeByAddressAll)
+        target_link_libraries(utils ntdll userenv bcrypt ws2_32 synchronization)
     endif()
 endif()
 

@@ -266,7 +266,7 @@ jobs:
 
   build-macos-arm:
     name: Mac OS ARM64
-    runs-on: macos-14
+    runs-on: macos-15 # replaces retired macos-14
 
     steps:
       - name: Checkout
@@ -330,7 +330,7 @@ jobs:
 
   compile-mac-universal:
     name: Mac OS Universal
-    runs-on: macos-14
+    runs-on: macos-15 # replaces retired macos-14
     needs:
       - build-macos-x86_64
       - build-macos-arm
@@ -399,7 +399,13 @@ jobs:
         shell: pwsh
         run: |
           curl -L -o boost.tar.gz https://github.com/MarkusJx/prebuilt-boost/releases/download/1.84.0/boost-1.84.0-windows-2022-mingw-static-x86.tar.gz
-          tar -xzf boost.tar.gz
+          # Only extract the headers and the libraries (with the CMake config files).
+          # The archive also contains the sources of Boost, where a test folder of Boost.Wave has a non-ASCII name:
+          # tar on recent runner images cannot read that name and exits with an error, even though it is not needed.
+          # Thus, check the extracted files instead of the exit code of tar.
+          tar -xzf boost.tar.gz boost/include boost/lib
+          if (-not (Test-Path boost/include/boost/version.hpp) -or -not (Test-Path boost/lib/cmake)) { throw "Failed to extract Boost" }
+          $global:LASTEXITCODE = 0
           mv boost C:/local/boost
 
       - name: Install Eigen3
