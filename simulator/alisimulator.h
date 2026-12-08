@@ -304,6 +304,16 @@ protected:
     int selectValidPositionForIndels(int upper_bound, vector<short int> &sequence);
     
     /**
+    *  randomly select the starting position of a deletion event of <length> sites (with constant indel-rate),
+    *  uniformly among all non-gap sites and the (length - 1) positions preceding the sequence
+    *  @param[out] position the position to start deleting sites from
+    *  @param[out] max_deleted_length the maximum number of non-gap sites to delete
+    *  (less than <length> if the deletion starts before the sequence)
+    *  @return FALSE if there is no site to delete
+    */
+    bool selectStartPositionForDeletion(int length, vector<short int> &sequence, int &position, int &max_deleted_length);
+
+    /**
         generate indel-size from its distribution
     */
     int generateIndelSize(IndelDistribution indel_dis);

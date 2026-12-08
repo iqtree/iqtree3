@@ -2838,7 +2838,9 @@ void AliSimulator::simulateSeqByGillespie(int segment_start, int &segment_length
         // generate a waiting time s1 by sampling from the exponential distribution with mean 1/total_event_rate
         double waiting_time = random_double_exponential_distribution(1.0 / total_event_rate, rstream);
         
-        if (waiting_time > branch_length)
+        // also stop if the total rate is not positive (i.e., no event can occur): it may be slightly negative (instead of zero)
+        // due to numerical errors when all sites were deleted, which would give an invalid (negative) waiting time
+        if (waiting_time > branch_length || !(total_event_rate > 0))
             break;
         else
         {
@@ -2871,6 +2873,24 @@ void AliSimulator::simulateSeqByGillespie(int segment_start, int &segment_length
                     int deletion_length = handleDeletion(sequence_length, node_seq_chunk, total_sub_rate, sub_rate_by_site, simulation_method, generator);
                     length_change = -deletion_length;
                     (*it)->node->sequence->num_gaps += deletion_length;
+
+                    // if this deletion removed the last site(s) of the sequence
+                    // (the check stops at the first non-gap site, so it is cheap unless the sequence starts with many gaps)
+                    if (deletion_length > 0
+                        && all_of(node_seq_chunk.begin(), node_seq_chunk.end(), [this](short int state) { return state == STATE_UNKNOWN; }))
+                    {
+                        // no site can mutate -> reset total_sub_rate, which is updated incrementally,
+                        // thus it could be slightly different from zero (due to numerical errors)
+                        total_sub_rate = 0;
+
+                        // show a warning (only once)
+                        static bool warned_all_sites_deleted = false;
+                        if (!warned_all_sites_deleted)
+                        {
+                            outWarning("All sites of at least one sequence were deleted, so the output may contain sequences with only gaps. You may have specified a too high deletion rate.");
+                            warned_all_sites_deleted = true;
+                        }
+                    }
                     break;
                 }
                 case SUBSTITUTION:
@@ -3103,12 +3123,15 @@ int AliSimulator::handleDeletion(int sequence_length, vector<short int> &indel_s
     
     // Randomly select the position/site (from the set of all sites) where the deletion event occurs
     int position = 0;
-    // with constant indel-rate -> based on a uniform distribution between 0 and the current length of the sequence
+    // the maximum number of (non-gap) sites that this event removes
+    int max_deleted_length = length;
+    // with constant indel-rate -> uniformly among all non-gap sites and the (length_D - 1) positions preceding the sequence
+    // (a deletion that starts before the sequence only removes the sites it overlaps)
     if (!params->indel_rate_variation)
     {
-        int upper_bound = sequence_length - length;
-        if (upper_bound > 0)
-            position = selectValidPositionForIndels(upper_bound, indel_sequence);
+        // stop if there is nothing to delete (i.e., all sites were already deleted)
+        if (!selectStartPositionForDeletion(length, indel_sequence, position, max_deleted_length))
+            return 0;
     }
     // with indel-rate variation -> based on the sub_rate_by_site
     else
@@ -3117,10 +3140,11 @@ int AliSimulator::handleDeletion(int sequence_length, vector<short int> &indel_s
         position = random_discrete_dis(generator);
     }
     
-    // Replace up to length_D sites by gaps from the sequence starting at the selected location
+    // Replace up to max_deleted_length sites by gaps from the sequence starting at the selected location
+    // (the deletion is truncated if it reaches the end of the sequence)
     int real_deleted_length = 0;
     double sub_rate_change = 0;
-    for (int i = 0; i < length && (position + i) < indel_sequence.size(); i++)
+    for (int i = 0; i < max_deleted_length && (position + i) < indel_sequence.size(); i++)
     {
         // if the current site is not a gap (has not been deleted) -> replacing it by a gap
         if (indel_sequence[position + i ] != STATE_UNKNOWN)
@@ -3232,6 +3256,81 @@ int AliSimulator::selectValidPositionForIndels(int upper_bound, vector<short int
         outError("Sorry! Could not select a valid position (not a deleted-site) for insertion/deletion events. You may specify a too high deletion rate, thus almost all sites were deleted. Please try again a a smaller deletion ratio!");
 
     return valid_positions[random_int((int)valid_positions.size())];
+}
+
+/**
+*  randomly select the starting position of a deletion event (with constant indel-rate)
+*
+*/
+bool AliSimulator::selectStartPositionForDeletion(int length, vector<short int> &sequence, int &position, int &max_deleted_length)
+{
+    // A deletion of <length> sites affects a sequence of L non-gap sites if it starts at one of these L sites
+    // or at one of the (length - 1) positions preceding the first site.
+    // These (L + length - 1) starting positions (slots) are equally likely, which is what the total deletion rate
+    // deletion_ratio * (L - 1 + mean_deletion_size) stands for (the same approach as DAWG and INDELible).
+    // Slot s < num_preceding_slots: the deletion starts before the sequence and only removes the first (s + 1) non-gap sites.
+    // Slot s >= num_preceding_slots: the deletion starts at site (s - num_preceding_slots) of the sequence.
+    // NOTES: 64-bit integers are used to avoid overflow with extremely long deletions.
+    const int64_t num_sites = sequence.size();
+    const int64_t num_preceding_slots = (length > 1 ? length - 1 : 0);
+    const int64_t num_slots = num_preceding_slots + num_sites;
+
+    // by default, delete up to <length> non-gap sites from the beginning of the sequence
+    position = 0;
+    max_deleted_length = length;
+
+    // Fast random selection: draw a slot until it is not a deleted-site.
+    // max attempts: num_slots.
+    // Cheap (O(1) amortized) whenever gaps are not the majority of the sequence
+    for (int64_t i = 0; i < num_slots; i++)
+    {
+        int64_t slot = (int64_t) floor(random_double() * num_slots);
+
+        // the deletion starts before the sequence
+        if (slot < num_preceding_slots)
+        {
+            max_deleted_length = (int) (slot + 1);
+            return true;
+        }
+
+        // the deletion starts at a site, which must not be a deleted site
+        slot -= num_preceding_slots;
+        if (slot < num_sites && sequence[slot] != STATE_UNKNOWN)
+        {
+            position = (int) slot;
+            return true;
+        }
+    }
+
+    // Fallback: when the sequence is heavily gapped (i.e., extreme cases), so random draws kept missing
+    // the non-gapped sites within the max attempts.
+    // Count all non-gapped sites once and pick uniformly among them and the preceding slots.
+    const int64_t num_nongap_sites = num_sites - count(sequence.begin(), sequence.end(), STATE_UNKNOWN);
+
+    // nothing to delete
+    if (num_nongap_sites <= 0)
+        return false;
+
+    int64_t slot = (int64_t) floor(random_double() * (num_preceding_slots + num_nongap_sites));
+
+    // the deletion starts before the sequence
+    if (slot < num_preceding_slots)
+    {
+        max_deleted_length = (int) (slot + 1);
+        return true;
+    }
+
+    // the deletion starts at the (slot - num_preceding_slots)-th non-gapped site
+    slot -= num_preceding_slots;
+    for (int64_t i = 0; i < num_sites; i++)
+        if (sequence[i] != STATE_UNKNOWN && slot-- == 0)
+        {
+            position = (int) i;
+            return true;
+        }
+
+    // should never be reached
+    return false;
 }
 
 /**
