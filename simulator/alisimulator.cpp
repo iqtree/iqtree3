@@ -3373,6 +3373,8 @@ double AliSimulator::computeMeanDelSize(int sequence_length)
         int num_success = 0;
         
         // randomly generate sequence_length random deletion-sizes from the deletion-distribution
+        // NOTES: these sizes are always generated, even when their mean is replaced by the exact mean (see below),
+        // to keep the sequence of random numbers (thus, the output of a given seed) the same as in previous versions
         for (int i = 0; i < sequence_length; i++)
         {
             int random_size = generateIndelSize(params->alisim_deletion_distribution);
@@ -3389,7 +3391,83 @@ double AliSimulator::computeMeanDelSize(int sequence_length)
         if (num_success == 0)
             outError("Could not generate positive deletion-sizes from the deletion-distribution. Please check and try again!");
         else
-            params->alisim_mean_deletion_size = (double)total/num_success;
+        {
+            // use the exact mean of the deletion-size distribution if it is available (the same approach as INDELible and DAWG),
+            // because the mean of the sizes generated above is noisy (especially with short sequences or heavy-tailed distributions)
+            const IndelDistribution &del_dis = params->alisim_deletion_distribution;
+            double exact_mean = -1;
+            switch (del_dis.indel_dis_type)
+            {
+                case GEO:
+                {
+                    // deletion-size = 1 + Geometric(p) (starting from 0) -> mean = 1/p
+                    double p = del_dis.param_1;
+                    if (p > 0 && p <= 1)
+                        exact_mean = 1.0 / p;
+                    break;
+                }
+                case NEG_BIN:
+                {
+                    // deletion-size = 1 + the sum of r Geometric(1 - q) (starting from 0) -> mean = 1 + r * q / (1 - q)
+                    int r = del_dis.param_1;
+                    double q = del_dis.param_2;
+                    if (r > 0 && q >= 0 && q < 1)
+                        exact_mean = 1.0 + r * q / (1.0 - q);
+                    break;
+                }
+                case ZIPF:
+                case LAV:
+                {
+                    // P(deletion-size = u) is proportional to u^(-a) (Zipfian) or (max * u / (max - u + 1))^(-a) (Lavalette), u = 1..max
+                    // NOTES: without <max>, the mean of the Zipfian distribution is not a finite sum (and it is infinite if a <= 2)
+                    double a = del_dis.param_1;
+                    int max = del_dis.param_2;
+                    if (max > 0)
+                    {
+                        double total_weight = 0;
+                        double total_size = 0;
+                        for (int u = 1; u <= max; u++)
+                        {
+                            double weight = del_dis.indel_dis_type == ZIPF ? pow((double) u, -a) : pow((double) max * u / (max - u + 1), -a);
+                            total_weight += weight;
+                            total_size += weight * u;
+                        }
+                        if (total_weight > 0)
+                            exact_mean = total_size / total_weight;
+                    }
+                    break;
+                }
+                default:
+                {
+                    // user-defined distribution: a deletion-size is the integer part of a number uniformly selected
+                    // from the user-defined list, where only positive sizes are accepted
+                    map<string, Distribution> &distributions = Params::getInstance().distributions;
+                    map<string, Distribution>::iterator dis_it = distributions.find(del_dis.user_defined_dis);
+                    if (dis_it != distributions.end())
+                    {
+                        istringstream iss_numbers(dis_it->second.random_numbers_str);
+                        double number;
+                        double total_size = 0;
+                        int num_sizes = 0;
+                        for (int i = 0; i < dis_it->second.pool_size && (iss_numbers >> number); i++)
+                        {
+                            int size = (int) number;
+                            if (size > 0)
+                            {
+                                total_size += size;
+                                num_sizes++;
+                            }
+                        }
+                        if (num_sizes > 0)
+                            exact_mean = total_size / num_sizes;
+                    }
+                    break;
+                }
+            }
+
+            // otherwise (e.g., the Zipfian distribution without <max>), use the mean of the sizes generated above
+            params->alisim_mean_deletion_size = exact_mean >= 1 ? exact_mean : (double)total/num_success;
+        }
     }
     
     return params->alisim_mean_deletion_size;
