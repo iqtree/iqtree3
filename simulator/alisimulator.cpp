@@ -2838,7 +2838,9 @@ void AliSimulator::simulateSeqByGillespie(int segment_start, int &segment_length
         // generate a waiting time s1 by sampling from the exponential distribution with mean 1/total_event_rate
         double waiting_time = random_double_exponential_distribution(1.0 / total_event_rate, rstream);
         
-        if (waiting_time > branch_length)
+        // also stop if the total rate is not positive (i.e., no event can occur): it may be slightly negative (instead of zero)
+        // due to numerical errors when all sites were deleted, which would give an invalid (negative) waiting time
+        if (waiting_time > branch_length || !(total_event_rate > 0))
             break;
         else
         {
@@ -2871,6 +2873,24 @@ void AliSimulator::simulateSeqByGillespie(int segment_start, int &segment_length
                     int deletion_length = handleDeletion(sequence_length, node_seq_chunk, total_sub_rate, sub_rate_by_site, simulation_method, generator);
                     length_change = -deletion_length;
                     (*it)->node->sequence->num_gaps += deletion_length;
+
+                    // if this deletion removed the last site(s) of the sequence
+                    // (the check stops at the first non-gap site, so it is cheap unless the sequence starts with many gaps)
+                    if (deletion_length > 0
+                        && all_of(node_seq_chunk.begin(), node_seq_chunk.end(), [this](short int state) { return state == STATE_UNKNOWN; }))
+                    {
+                        // no site can mutate -> reset total_sub_rate, which is updated incrementally,
+                        // thus it could be slightly different from zero (due to numerical errors)
+                        total_sub_rate = 0;
+
+                        // show a warning (only once)
+                        static bool warned_all_sites_deleted = false;
+                        if (!warned_all_sites_deleted)
+                        {
+                            outWarning("All sites of at least one sequence were deleted, so the output may contain sequences with only gaps. You may have specified a too high deletion rate.");
+                            warned_all_sites_deleted = true;
+                        }
+                    }
                     break;
                 }
                 case SUBSTITUTION:
@@ -3103,12 +3123,15 @@ int AliSimulator::handleDeletion(int sequence_length, vector<short int> &indel_s
     
     // Randomly select the position/site (from the set of all sites) where the deletion event occurs
     int position = 0;
-    // with constant indel-rate -> based on a uniform distribution between 0 and the current length of the sequence
+    // the maximum number of (non-gap) sites that this event removes
+    int max_deleted_length = length;
+    // with constant indel-rate -> uniformly among all non-gap sites and the (length_D - 1) positions preceding the sequence
+    // (a deletion that starts before the sequence only removes the sites it overlaps)
     if (!params->indel_rate_variation)
     {
-        int upper_bound = sequence_length - length;
-        if (upper_bound > 0)
-            position = selectValidPositionForIndels(upper_bound, indel_sequence);
+        // stop if there is nothing to delete (i.e., all sites were already deleted)
+        if (!selectStartPositionForDeletion(length, indel_sequence, position, max_deleted_length))
+            return 0;
     }
     // with indel-rate variation -> based on the sub_rate_by_site
     else
@@ -3117,10 +3140,11 @@ int AliSimulator::handleDeletion(int sequence_length, vector<short int> &indel_s
         position = random_discrete_dis(generator);
     }
     
-    // Replace up to length_D sites by gaps from the sequence starting at the selected location
+    // Replace up to max_deleted_length sites by gaps from the sequence starting at the selected location
+    // (the deletion is truncated if it reaches the end of the sequence)
     int real_deleted_length = 0;
     double sub_rate_change = 0;
-    for (int i = 0; i < length && (position + i) < indel_sequence.size(); i++)
+    for (int i = 0; i < max_deleted_length && (position + i) < indel_sequence.size(); i++)
     {
         // if the current site is not a gap (has not been deleted) -> replacing it by a gap
         if (indel_sequence[position + i ] != STATE_UNKNOWN)
@@ -3235,6 +3259,81 @@ int AliSimulator::selectValidPositionForIndels(int upper_bound, vector<short int
 }
 
 /**
+*  randomly select the starting position of a deletion event (with constant indel-rate)
+*
+*/
+bool AliSimulator::selectStartPositionForDeletion(int length, vector<short int> &sequence, int &position, int &max_deleted_length)
+{
+    // A deletion of <length> sites affects a sequence of L non-gap sites if it starts at one of these L sites
+    // or at one of the (length - 1) positions preceding the first site.
+    // These (L + length - 1) starting positions (slots) are equally likely, which is what the total deletion rate
+    // deletion_ratio * (L - 1 + mean_deletion_size) stands for (the same approach as DAWG and INDELible).
+    // Slot s < num_preceding_slots: the deletion starts before the sequence and only removes the first (s + 1) non-gap sites.
+    // Slot s >= num_preceding_slots: the deletion starts at site (s - num_preceding_slots) of the sequence.
+    // NOTES: 64-bit integers are used to avoid overflow with extremely long deletions.
+    const int64_t num_sites = sequence.size();
+    const int64_t num_preceding_slots = (length > 1 ? length - 1 : 0);
+    const int64_t num_slots = num_preceding_slots + num_sites;
+
+    // by default, delete up to <length> non-gap sites from the beginning of the sequence
+    position = 0;
+    max_deleted_length = length;
+
+    // Fast random selection: draw a slot until it is not a deleted-site.
+    // max attempts: num_slots.
+    // Cheap (O(1) amortized) whenever gaps are not the majority of the sequence
+    for (int64_t i = 0; i < num_slots; i++)
+    {
+        int64_t slot = (int64_t) floor(random_double() * num_slots);
+
+        // the deletion starts before the sequence
+        if (slot < num_preceding_slots)
+        {
+            max_deleted_length = (int) (slot + 1);
+            return true;
+        }
+
+        // the deletion starts at a site, which must not be a deleted site
+        slot -= num_preceding_slots;
+        if (slot < num_sites && sequence[slot] != STATE_UNKNOWN)
+        {
+            position = (int) slot;
+            return true;
+        }
+    }
+
+    // Fallback: when the sequence is heavily gapped (i.e., extreme cases), so random draws kept missing
+    // the non-gapped sites within the max attempts.
+    // Count all non-gapped sites once and pick uniformly among them and the preceding slots.
+    const int64_t num_nongap_sites = num_sites - count(sequence.begin(), sequence.end(), STATE_UNKNOWN);
+
+    // nothing to delete
+    if (num_nongap_sites <= 0)
+        return false;
+
+    int64_t slot = (int64_t) floor(random_double() * (num_preceding_slots + num_nongap_sites));
+
+    // the deletion starts before the sequence
+    if (slot < num_preceding_slots)
+    {
+        max_deleted_length = (int) (slot + 1);
+        return true;
+    }
+
+    // the deletion starts at the (slot - num_preceding_slots)-th non-gapped site
+    slot -= num_preceding_slots;
+    for (int64_t i = 0; i < num_sites; i++)
+        if (sequence[i] != STATE_UNKNOWN && slot-- == 0)
+        {
+            position = (int) i;
+            return true;
+        }
+
+    // should never be reached
+    return false;
+}
+
+/**
     generate indel-size from its distribution
 */
 int AliSimulator::generateIndelSize(IndelDistribution indel_dis)
@@ -3274,6 +3373,8 @@ double AliSimulator::computeMeanDelSize(int sequence_length)
         int num_success = 0;
         
         // randomly generate sequence_length random deletion-sizes from the deletion-distribution
+        // NOTES: these sizes are always generated, even when their mean is replaced by the exact mean (see below),
+        // to keep the sequence of random numbers (thus, the output of a given seed) the same as in previous versions
         for (int i = 0; i < sequence_length; i++)
         {
             int random_size = generateIndelSize(params->alisim_deletion_distribution);
@@ -3290,7 +3391,83 @@ double AliSimulator::computeMeanDelSize(int sequence_length)
         if (num_success == 0)
             outError("Could not generate positive deletion-sizes from the deletion-distribution. Please check and try again!");
         else
-            params->alisim_mean_deletion_size = (double)total/num_success;
+        {
+            // use the exact mean of the deletion-size distribution if it is available (the same approach as INDELible and DAWG),
+            // because the mean of the sizes generated above is noisy (especially with short sequences or heavy-tailed distributions)
+            const IndelDistribution &del_dis = params->alisim_deletion_distribution;
+            double exact_mean = -1;
+            switch (del_dis.indel_dis_type)
+            {
+                case GEO:
+                {
+                    // deletion-size = 1 + Geometric(p) (starting from 0) -> mean = 1/p
+                    double p = del_dis.param_1;
+                    if (p > 0 && p <= 1)
+                        exact_mean = 1.0 / p;
+                    break;
+                }
+                case NEG_BIN:
+                {
+                    // deletion-size = 1 + the sum of r Geometric(1 - q) (starting from 0) -> mean = 1 + r * q / (1 - q)
+                    int r = del_dis.param_1;
+                    double q = del_dis.param_2;
+                    if (r > 0 && q >= 0 && q < 1)
+                        exact_mean = 1.0 + r * q / (1.0 - q);
+                    break;
+                }
+                case ZIPF:
+                case LAV:
+                {
+                    // P(deletion-size = u) is proportional to u^(-a) (Zipfian) or (max * u / (max - u + 1))^(-a) (Lavalette), u = 1..max
+                    // NOTES: without <max>, the mean of the Zipfian distribution is not a finite sum (and it is infinite if a <= 2)
+                    double a = del_dis.param_1;
+                    int max = del_dis.param_2;
+                    if (max > 0)
+                    {
+                        double total_weight = 0;
+                        double total_size = 0;
+                        for (int u = 1; u <= max; u++)
+                        {
+                            double weight = del_dis.indel_dis_type == ZIPF ? pow((double) u, -a) : pow((double) max * u / (max - u + 1), -a);
+                            total_weight += weight;
+                            total_size += weight * u;
+                        }
+                        if (total_weight > 0)
+                            exact_mean = total_size / total_weight;
+                    }
+                    break;
+                }
+                default:
+                {
+                    // user-defined distribution: a deletion-size is the integer part of a number uniformly selected
+                    // from the user-defined list, where only positive sizes are accepted
+                    map<string, Distribution> &distributions = Params::getInstance().distributions;
+                    map<string, Distribution>::iterator dis_it = distributions.find(del_dis.user_defined_dis);
+                    if (dis_it != distributions.end())
+                    {
+                        istringstream iss_numbers(dis_it->second.random_numbers_str);
+                        double number;
+                        double total_size = 0;
+                        int num_sizes = 0;
+                        for (int i = 0; i < dis_it->second.pool_size && (iss_numbers >> number); i++)
+                        {
+                            int size = (int) number;
+                            if (size > 0)
+                            {
+                                total_size += size;
+                                num_sizes++;
+                            }
+                        }
+                        if (num_sizes > 0)
+                            exact_mean = total_size / num_sizes;
+                    }
+                    break;
+                }
+            }
+
+            // otherwise (e.g., the Zipfian distribution without <max>), use the mean of the sizes generated above
+            params->alisim_mean_deletion_size = exact_mean >= 1 ? exact_mean : (double)total/num_success;
+        }
     }
     
     return params->alisim_mean_deletion_size;

@@ -582,7 +582,9 @@ if (NOT IQTREE_FLAGS MATCHES "single")
 
     if(APPLE)
     	if(OSX_NATIVE_ARCHITECTURE STREQUAL "arm64")
-            if(MACOS_MAJOR_VERSION GREATER_EQUAL 26)
+            # NOTE: recent Clang versions (e.g., Apple Clang 17+ in Xcode 16.3+, also available on macOS 15) call new OpenMP functions
+            # (e.g., __kmpc_dispatch_deinit), which only exist in the newer libomp.a in libmac26_m1 (it also supports macOS 11+)
+            if(MACOS_MAJOR_VERSION GREATER_EQUAL 26 OR (CLANG AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 17))
                 message("Using libmac26_m1 for macOS ${MACOS_VERSION}")
                 link_directories(${PROJECT_SOURCE_DIR}/libmac26_m1)
                 LIST(APPEND STATIC_LIBS "${PROJECT_SOURCE_DIR}/libmac26_m1/libomp.a" "${PROJECT_SOURCE_DIR}/libmac_m1/libz.a")
