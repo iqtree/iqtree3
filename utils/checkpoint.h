@@ -193,7 +193,7 @@ public:
     /**
         get an array from checkpoint
         @param key key name
-        @param num number of elements
+        @param maxnum number of elements
         @param[out] value value
     */
 	template<class T>
@@ -205,19 +205,27 @@ public:
         iterator it = find(key);
         if (it == end())
             return false;
-        size_t pos = 0, next_pos;
+        const string &values = it->second;
+        const auto report_length_error = [&] {
+            outError("Wrong number of values for checkpoint array " + key
+                + " (expected " + convertIntToString(maxnum) + ")");
+        };
+        if (maxnum < 0 || (maxnum == 0 && !values.empty()))
+            report_length_error();
+        size_t pos = 0;
         for (int i = 0; i < maxnum; i++) {
-        	next_pos = it->second.find(", ", pos);
-            CkpStream ss(it->second.substr(pos, next_pos-pos));
-        	if (!(ss >> value[i]))
-                break;
-            if (next_pos == string::npos) {
-                ASSERT(i == maxnum-1);
-                break;
-            }
-        	pos = next_pos+2;
+            size_t next_pos = values.find(", ", pos);
+            if ((next_pos == string::npos) != (i == maxnum - 1))
+                report_length_error();
+            CkpStream ss(values.substr(pos, next_pos - pos));
+            if (!(ss >> value[i]))
+                outError("Invalid value in checkpoint array " + key);
+            ss >> ws;
+            if (!ss.eof())
+                outError("Invalid value in checkpoint array " + key);
+            if (next_pos != string::npos)
+                pos = next_pos + 2;
         }
-        ASSERT(next_pos == string::npos);
         return true;
     }
 
