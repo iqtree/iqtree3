@@ -538,6 +538,9 @@ private:
      * job_type = 2 : for all merges
      */
     void getBestModel(int job_type);
+    DoubleVector rankingValues(size_t block, const string &metric);
+    StrVector ranking_metrics;
+    map<pair<string, set<int>>, DoubleVector> ranking_cache;
 
 #ifdef _IQTREE_MPI
     

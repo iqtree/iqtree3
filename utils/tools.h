@@ -1039,8 +1039,8 @@ public:
     /** set of rate models used for model merging phase */
     string merge_rates;
 
-    /** use logarithm of rates for clustering algorithm */
-    bool partfinder_log_rate;
+    /** Candidate ranking metrics for relaxed partition clustering (empty selects defaults). */
+    StrVector partfinder_metrics;
 
     /** use mAIC as partition merging criterion */
     bool marginal_lh_aic;

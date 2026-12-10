@@ -2372,23 +2372,34 @@ bool compareJob(const pair<int,double> &a, const pair<int, double> &b) {
 /**
  find k-closest partition pairs for rcluster algorithm
  */
-void findClosestPairs(SuperAlignment *super_aln, DoubleVector &lenvec, vector<set<int> > &gene_sets,
-                      double log_transform, vector<SubsetPair> &closest_pairs) {
-
-    for (int part1 = 0; part1 < lenvec.size()-1; part1++)
-        for (int part2 = part1+1; part2 < lenvec.size(); part2++)
-            if (super_aln->partitions[*gene_sets[part1].begin()]->seq_type == super_aln->partitions[*gene_sets[part2].begin()]->seq_type &&
-                super_aln->partitions[*gene_sets[part1].begin()]->genetic_code == super_aln->partitions[*gene_sets[part2].begin()]->genetic_code) {
-                // only merge partitions of the same data type
-                SubsetPair pair;
-                pair.first = part1;
-                pair.second = part2;
-                if (log_transform)
-                    pair.distance = fabs(log(lenvec[part1]) - log(lenvec[part2]));
-                else
-                    pair.distance = fabs(lenvec[part1] - lenvec[part2]);
-                closest_pairs.push_back(pair);
+static void findClosestPairs(SuperAlignment *super_aln, const vector<DoubleVector> &values,
+                             const vector<set<int>> &gene_sets, bool sum_sites,
+                             vector<SubsetPair> &closest_pairs) {
+    for (size_t part1 = 0; part1 < values.size(); ++part1) {
+        const Alignment *first = super_aln->partitions[*gene_sets[part1].begin()];
+        for (size_t part2 = part1 + 1; part2 < values.size(); ++part2) {
+            const Alignment *second = super_aln->partitions[*gene_sets[part2].begin()];
+            if (first->seq_type != second->seq_type || first->genetic_code != second->genetic_code ||
+                first->num_states != second->num_states)
+                continue;
+            SubsetPair pair;
+            pair.first = part1;
+            pair.second = part2;
+            const DoubleVector &left = values[part1], &right = values[part2];
+            ASSERT(left.size() == right.size());
+            if (left.size() == 1) {
+                pair.distance = sum_sites ? left[0] + right[0] : fabs(left[0] - right[0]);
+            } else {
+                // Squared Euclidean distance gives the same shortlist ordering.
+                pair.distance = 0.0;
+                for (size_t i = 0; i < left.size(); ++i) {
+                    double diff = left[i] - right[i];
+                    pair.distance += diff * diff;
+                }
             }
+            closest_pairs.push_back(pair);
+        }
+    }
     if (!closest_pairs.empty() && Params::getInstance().partfinder_rcluster < 100) {
         // sort distance
         std::sort(closest_pairs.begin(), closest_pairs.end(), comparePairs);
@@ -4548,7 +4559,7 @@ ModelPairSet PartitionFinder::getBetterPairsmAIC() {
         //time-saving strategies for clustering method
         if (params->partition_merge != MERGE_GREEDY) {
             // early stopping: if no better mAIC pairs until going through number pairs reach to number of current partitions
-            if (cur_better_pairs.size() == 0 && index > gene_sets.size()) break;
+            if (cur_better_pairs.size() == 0 && index > gene_sets.size()*2) break;
 
             // check for compatibility
             vector<int> overlap; // index of partitions in the merged pair
@@ -4636,8 +4647,7 @@ ModelPairSet PartitionFinder::getBetterPairsmAIC() {
         removeMaicBlock(getSubsetName(in_tree, gene_sets[it->second.part1]));
         removeMaicBlock(getSubsetName(in_tree, gene_sets[it->second.part2]));
     }
-    cout << evaluated << " candidate schemes scored" << endl;
-    cout << cur_better_pairs.size() << " compatible better partition pairs found based on mAIC" << endl;
+    cout << cur_better_pairs.size() << " compatible better partition pairs found based on mAIC found after scoring " << evaluated << " candidate schemes" << endl;
     cpu_time = getCPUTime() - cpu_time;
     real_time = getRealTime() - real_time;
     cout << "CPU time for computing mAIC scores: " << cpu_time << " seconds (" << convert_time(cpu_time) << ")" << endl;
@@ -5047,6 +5057,63 @@ void PartitionFinder::processPartitionJob(int j, vector<pair<int,double> >& jobs
     }
 }
 
+// Compute each block's features once across merge rounds. Fitted parameters
+// use the same block model and checkpoint as cross-partition likelihoods.
+DoubleVector PartitionFinder::rankingValues(size_t block, const string &metric) {
+    if (metric == "tree") return {lenvec[block]};
+    if (metric == "logtree") return {log(lenvec[block])};
+    auto &genes = gene_sets[block];
+    if (metric == "sites") return {double(getSubsetAlnLength(in_tree, genes))};
+
+    auto &value = ranking_cache[{metric, genes}];
+    if (!value.empty()) return value;
+    if (metric == "freq") {
+        value.assign(in_tree->at(*genes.begin())->aln->num_states, 0.0);
+        for (int gene : genes) {
+            Alignment *aln = in_tree->at(gene)->aln;
+            vector<size_t> counts(aln->STATE_UNKNOWN + 1);
+            aln->countStatesForSites(0, aln->getNPattern(), counts.data());
+            for (int state = 0; state < aln->num_states; ++state)
+                value[state] += counts[state];
+        }
+        double total = accumulate(value.begin(), value.end(), 0.0);
+        if (total > 0.0)
+            for (double &freq : value)
+                freq /= total;
+        return value;
+    }
+
+    unique_ptr<Alignment> aln(super_aln->concatenateAlignments(genes));
+    unique_ptr<PhyloTree> tree(in_tree->extractSubtree(genes));
+    tree->setAlignment(aln.get());
+    tree->setParams(params);
+    string name = model_names[block];
+    tree->setModelFactory(new ModelFactory(*params, name, tree.get(), models_block));
+    model_info->startStruct(getSubsetName(in_tree, genes));
+    tree->getModelFactory()->setCheckpoint(model_info);
+    tree->getModelFactory()->restoreCheckpoint();
+    model_info->endStruct();
+    if (metric == "alpha") {
+        RateHeterogeneity *rate = tree->getRate();
+        double alpha = rate->getGammaShape();
+        value = {!rate->isFreeRate() && alpha > 0.0 ? alpha : MAX_GAMMA_SHAPE};
+    } else {
+        ModelSubst *model = tree->getModel();
+        if (!model->isReversible() || model->isMixture() || model->isSiteSpecificModel())
+            outError("--merge-metric subst requires a single reversible substitution matrix");
+        value.resize(model->getNumRateEntries());
+        model->getRateMatrix(value.data());
+        // Empirical protein matrices can use different arbitrary scales.
+        if (aln->seq_type != SEQ_DNA) {
+            double mean = accumulate(value.begin(), value.end(), 0.0) / value.size();
+            if (mean > 0.0)
+                for (double &rate : value)
+                    rate /= mean;
+        }
+    }
+    return value;
+}
+
 /**
  * compute the best model
  * job_type = 1 : for all partitions
@@ -5078,12 +5145,16 @@ void PartitionFinder::getBestModel(int job_type) {
         sorted_pairs.clear();
         // find closest partition pairs
         closest_pairs.clear();
-        findClosestPairs(super_aln, lenvec, gene_sets, false, closest_pairs);
-        if (params->partfinder_log_rate) {
-            // additional consider pairs by log-rate
-            vector<SubsetPair> log_closest_pairs;
-            findClosestPairs(super_aln, lenvec, gene_sets, true, log_closest_pairs);
-            mergePairs(closest_pairs, log_closest_pairs);
+        for (const string &metric : ranking_metrics) {
+            vector<DoubleVector> values(gene_sets.size());
+            for (size_t block = 0; block < gene_sets.size(); ++block)
+                values[block] = rankingValues(block, metric);
+            vector<SubsetPair> ranked;
+            findClosestPairs(super_aln, values, gene_sets, metric == "sites", ranked);
+            if (closest_pairs.empty())
+                closest_pairs.swap(ranked);
+            else
+                mergePairs(closest_pairs, ranked);
         }
 
         // sort partition by computational cost for OpenMP/MPI effciency
@@ -5406,10 +5477,14 @@ void PartitionFinder::test_PartitionModel() {
     else if (params->partition_merge == MERGE_KMEANS)
         part_algo = "Kmean Algorithm";
 
+    ranking_metrics = params->partfinder_metrics;
+    if (ranking_metrics.empty())
+        ranking_metrics = params->marginal_lh_aic ? StrVector{"freq"} : StrVector{"tree", "logtree"};
+
     // for greedy algorithm
     if (params->partition_merge == MERGE_GREEDY) {
         params->partfinder_rcluster_max = in_tree->size() * (in_tree->size()-1) / 2;
-        params->partfinder_log_rate = false;
+        ranking_metrics = {"tree"};
         params->partfinder_rcluster = 100.0;
     }
 
@@ -5433,6 +5508,12 @@ void PartitionFinder::test_PartitionModel() {
         cout << endl;
         cout << "PartitionFinder's parameters:" << endl;
         cout << part_algo << endl;
+        if (params->partition_merge == MERGE_RCLUSTER || params->partition_merge == MERGE_RCLUSTERF) {
+            cout << "Candidate ranking:";
+            for (const string &metric : ranking_metrics)
+                cout << " " << metric;
+            cout << endl;
+        }
         cout << "Percentage: " << params->partfinder_rcluster << endl;
         cout << "Maximum pairs: " << params->partfinder_rcluster_max << endl;
         cout << endl;
