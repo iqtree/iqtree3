@@ -505,11 +505,8 @@ private:
      */
     double getmAICforMergeScheme(vector<set<int> > gene_sets, StrVector model_names, int df, bool merge, bool warmup_cache = false);
 
-    /**
-     * evict from the cross-round mAIC column cache every entry whose data- or class-block
-     * overlaps the just-merged partition set (their blocks no longer recur)
-     */
-    void evictMergedFromCache(set<int> &merged_set);
+    // Remove a block absorbed by a merge and its cached site-likelihood columns.
+    void removeMaicBlock(const string &block);
 
     /**
      * get compatible partition pairs that improve mAIC
