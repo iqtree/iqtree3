@@ -17,7 +17,6 @@
  *   Free Software Foundation, Inc.,                                       *
  *   59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.             *
  ***************************************************************************/
-#include <map>
 #include "partitionmodel.h"
 #include "alignment/superalignment.h"
 #include "alignment/alignmentpairwise.h"
@@ -337,6 +336,32 @@ double PartitionModel::targetFunk(double x[]) {
     return res;
 }
 
+// The likelihood kernel indexes ASC patterns by the tips and sites of the
+// evaluation tree. Only the fitted substitution and rate parameters are shared.
+static unique_ptr<ModelFactory> makeMarginalAscFactory(ModelFactory &fitted, Alignment &data,
+                                                       bool add_gappy_taxon) {
+    unique_ptr<ModelFactory> dest(new ModelFactory());
+    dest->model = fitted.model;
+    dest->site_rate = fitted.site_rate;
+    dest->fused_mix_rate = fitted.fused_mix_rate;
+    dest->is_continuous_gamma = fitted.is_continuous_gamma;
+    dest->setASC(fitted.getASC());
+    if (dest->getASC() == ASC_VARIANT) {
+        // Preserve the constant states excluded by the fitted Lewis model,
+        // even when one of those states is observed as constant in the data.
+        for (const Pattern &constant : fitted.unobserved_ptns) {
+            dest->unobserved_ptns.emplace_back();
+            dest->unobserved_ptns.back().assign(data.getNSeq(), constant.front());
+        }
+    } else {
+        // Holder's correction also depends on the data's site-specific gaps.
+        data.getUnobservedConstPatterns(dest->getASC(), dest->unobserved_ptns);
+    }
+    if (add_gappy_taxon)
+        for (Pattern &pattern : dest->unobserved_ptns)
+            pattern.push_back(data.STATE_UNKNOWN);
+    return dest;
+}
 
 double PartitionModel::computeMarginalLhForPartitions(vector<int> &part_indices, bool remove_empty_seq) {
     PhyloSuperTree *tree = (PhyloSuperTree*)site_rate->getTree();
@@ -352,11 +377,10 @@ double PartitionModel::computeMarginalLhForPartitions(vector<int> &part_indices,
             9, 10 //512+1024 // U = I or L
     };
 
-    // go through the number of sites of each partition to compute the class weights
     vector<double> weight_array, log_weight_array;
     double sum_sites = 0.0;
 
-    // compute "class weights"
+    // Weight each model partition by its fraction of the sites.
     for (int j = 0; j < nparts; j++) {
         int part_sites = tree->at(part_indices[j])->getAlnNSite();
         weight_array.push_back(part_sites);
@@ -372,17 +396,16 @@ double PartitionModel::computeMarginalLhForPartitions(vector<int> &part_indices,
     //get sets of taxa for each partition tree in advance
     vector<StrVector> t_seqs_vec_array(nparts);
     vector<set<string> > t_seqs_set_array(nparts);
-    int ntaxa = tree->getNumTaxa();
-    StrVector taxa_names;
+    const bool linked_lengths = tree->params->partition_type == BRLEN_SCALE ||
+                                tree->params->partition_type == BRLEN_FIX;
 
     if (remove_empty_seq) {
         for (int j = 0; j < nparts; j++) {
             PhyloTree *t = tree->at(part_indices[j]);
-            t->getTaxaName(t_seqs_vec_array[j]);
+            t_seqs_vec_array[j] = t->aln->getSeqNames();
             t_seqs_set_array[j].insert(t_seqs_vec_array[j].begin(), t_seqs_vec_array[j].end());
         }
     } else {
-        tree->getTaxaName(taxa_names);
         for (int j = 0; j < nparts; j++) {
             Alignment *orig_aln = tree->at(part_indices[j])->aln;
             Alignment *part_aln = orig_aln->removeGappySeq(false);
@@ -395,14 +418,19 @@ double PartitionModel::computeMarginalLhForPartitions(vector<int> &part_indices,
         }
     }
 
-    // compute the mixture-based log-likelihood
-    double mix_lh = 0.0;
-
     // collect the (j,k) columns still to compute into one flat list
     vector<int> nptn_arr(nparts);
     vector<IntVector> ptn_rep_arr(nparts);
-    vector<double*> lh_arrays(nparts, nullptr);
-    vector<vector<char> > col_cacheable(nparts);
+    // Each column points either to persistent cache storage or to this call's scratch space.
+    vector<vector<double*>> columns(nparts, vector<double*>(nparts));
+    vector<unique_ptr<double[]>> scratch(nparts);
+    vector<bool> cache_block(nparts);
+    int cached_blocks = 0;
+    for (int k = 0; k < nparts; ++k) {
+        cache_block[k] = maic_cache && (!maic_blocks || maic_blocks->count(tree->at(part_indices[k])->aln->name));
+        if (cache_block[k])
+            ++cached_blocks;
+    }
     vector<pair<int,int> > todo;                 // (j,k) columns to compute
     for (int j = 0; j < nparts; j++) {
         Alignment *tree1_aln = tree->at(part_indices[j])->aln;
@@ -417,32 +445,45 @@ double PartitionModel::computeMarginalLhForPartitions(vector<int> &part_indices,
             if (ptn_rep_arr[j][pid] < 0) ptn_rep_arr[j][pid] = l;
         }
 
-        lh_arrays[j] = new double[(size_t)nparts * tree1_nptn];
-        col_cacheable[j].assign(nparts, 0);
-
-        // cache pre-pass: fill hits, mark the rest to compute (cacheable = both blocks current)
-        string data_name = tree1_aln->name;
-        vector<char> need_compute(nparts, 1);
-        if (maic_cache) {
-            bool data_ok = !maic_blocks || maic_blocks->count(data_name);
-            for (int k = 0; k < nparts; k++) {
-                if (!data_ok) break;
-                const string &class_name = tree->at(part_indices[k])->aln->name;
-                if (maic_blocks && !maic_blocks->count(class_name))
-                    continue; // candidate (merged) block: compute but never cache
-                col_cacheable[j][k] = 1;
-                auto it = maic_cache->find(data_name + '\x01' + class_name);
-                if (it != maic_cache->end()) {
-                    std::copy(it->second.begin(), it->second.end(), lh_arrays[j] + (size_t)tree1_nptn*k);
-                    need_compute[k] = 0;
+        int scratch_columns = cache_block[j] ? nparts - cached_blocks : nparts;
+        if (scratch_columns)
+            scratch[j].reset(new double[(size_t)scratch_columns * tree1_nptn]);
+        size_t offset = 0;
+        for (int k = 0; k < nparts; ++k) {
+            if (cache_block[j] && cache_block[k]) {
+                string key = tree1_aln->name + '\x01' + tree->at(part_indices[k])->aln->name;
+                auto it = maic_cache->lower_bound(key);
+                if (it != maic_cache->end() && it->first == key) {
+                    columns[j][k] = it->second.data();
+                    continue;
                 }
+                // Allocate cache misses before the parallel loop. Each job writes one column.
+                it = maic_cache->emplace_hint(it, std::move(key), vector<double>(tree1_nptn));
+                columns[j][k] = it->second.data();
+            } else {
+                columns[j][k] = scratch[j].get() + offset;
+                offset += tree1_nptn;
             }
+            todo.emplace_back(j, k);
         }
-        for (int k = 0; k < nparts; k++)
-            if (need_compute[k]) todo.push_back(make_pair(j, k));
     }
 
-    // compute all pending (j,k) columns in ONE parallel loop.
+    // (Unlinked model only) Build each model partition tree (tree 2) once if a pending tree1 needs extra taxa.
+    vector<unique_ptr<PhyloTree>> extended_trees(nparts);
+    if (tree->params->partition_type == BRLEN_OPTIMIZE) {
+        for (const auto &column : todo) {
+            int k = column.second;
+            const auto &tree1_taxa = t_seqs_set_array[column.first];
+            const auto &tree2_taxa = t_seqs_set_array[k];
+            if (extended_trees[k] || includes(tree2_taxa.begin(), tree2_taxa.end(),
+                                              tree1_taxa.begin(), tree1_taxa.end()))
+                continue;
+            PhyloTree *tree2 = tree->at(part_indices[k]);
+            extended_trees[k] = extendUnlinkedTree(tree, tree2, tree2_taxa);
+        }
+    }
+
+    // In each pending (j, k) pair, j supplies the data and k supplies the model and tree.
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) if(tree->num_threads > 1)
 #endif
@@ -453,85 +494,60 @@ double PartitionModel::computeMarginalLhForPartitions(vector<int> &part_indices,
             int tree1_nptn = nptn_arr[j];
             IntVector &ptn_rep_site = ptn_rep_arr[j];
             StrVector &tree1_seqs = t_seqs_vec_array[j];
-            double *lh_array = lh_arrays[j];
+            double *lh_column = columns[j][k];
             PhyloTree *tree2 = tree->at(part_indices[k]);
 
-            // get the intersection of tree1_aln and tree2.
-            set<string> inter_seqs;
-            IntVector inter_seqs_id, missing_seqs_id;
-
-            set<string> tree2_seqs_set = t_seqs_set_array[k];
-            StrVector tree2_seqs = t_seqs_vec_array[k];
-            for (string seq_name : tree1_seqs) {
+            // Get the taxa only appears in tree1
+            const auto &tree2_taxa = t_seqs_set_array[k];
+            bool extend_tree = false;
+            set<string> evaluated_taxa;
+            IntVector evaluated_ids, frequency_only_ids;
+            for (const string &seq_name : tree1_seqs) {
                 int seq_id = tree1_aln->getSeqID(seq_name);
-                if (tree2_seqs_set.find(seq_name) != tree2_seqs_set.end()) {
-                    inter_seqs.insert(seq_name);
-                    if (seq_id >= 0) {
-                        inter_seqs_id.push_back(seq_id);
+                if (!tree2_taxa.count(seq_name)) {
+                    // Separate partition topologies (-S) have no shared reference tree.
+                    if (tree->params->partition_type == TOPO_UNLINKED) {
+                        frequency_only_ids.push_back(seq_id);
+                        continue;
                     }
-                } else {
-                    missing_seqs_id.push_back(seq_id);
+                    extend_tree = true;
                 }
+                evaluated_taxa.insert(seq_name);
+                evaluated_ids.push_back(seq_id);
             }
 
-            //compute log state frequencies
-            int n_states = tree2->getModel()->num_states;
-            double *state_freq = new double[n_states];
-            tree2->getModel()->getStateFrequency(state_freq);
-
-            vector<double> log_state_freq(n_states);
-            for (int n = 0; n < n_states; n++) {
-                log_state_freq[n] = log(state_freq[n]);
-            }
-
-            if (inter_seqs_id.size() > 1 ||
-                (inter_seqs_id.size() == 1 && !tree2->getModel()->isReversible())) {
+            const bool use_tree = evaluated_ids.size() > 1 ||
+                (evaluated_ids.size() == 1 && !tree2->getModel()->isReversible());
+            if (use_tree) {
                 // the gappy-taxon branch below mutates sub_tree1_aln in place, so we must NOT
                 // alias tree1_aln when it runs (that would corrupt the shared partition alignment).
-                bool gappy_case = (inter_seqs_id.size() == 2 && tree2->getModel()->isReversible()) ||
-                                  (inter_seqs_id.size() == 1 && !tree2->getModel()->isReversible());
-                bool own_sub1_aln = tree1_seqs.size() != inter_seqs.size()
-                                    || (!remove_empty_seq && tree1_seqs.size() < ntaxa)
-                                    || gappy_case;
+                bool gappy_case = (evaluated_ids.size() == 2 && tree2->getModel()->isReversible()) ||
+                                  (evaluated_ids.size() == 1 && !tree2->getModel()->isReversible());
+                bool own_sub1_aln = evaluated_ids.size() != tree1_aln->getNSeq() || gappy_case;
 
                 // subset tree1_aln (own a private copy unless it is exactly tree1_aln and untouched)
                 Alignment *sub_tree1_aln = own_sub1_aln
-                    ? tree1_aln->extractSubAlignment(inter_seqs_id, 0, 0, nullptr, false)
+                    ? tree1_aln->extractSubAlignment(evaluated_ids, 0, 0, nullptr, false)
                     : tree1_aln;
 
-                // subset tree2
-                PhyloTree *sub_tree2 = nullptr;
-                int tree2_ntaxa;
-                if (remove_empty_seq) {
-                    tree2_ntaxa = tree2_seqs.size();
-                } else {
-                    tree2_ntaxa = ntaxa;
-                }
-                string inter_seqs_set (tree2_ntaxa, 0);
+                PhyloTree *branch_source = tree2;
+                if (extend_tree)
+                    branch_source = linked_lengths ? tree : extended_trees[k].get(); //for linked and proportional model, copy the supertree and scale; for unlinked model, copy the editted tree
+                const StrVector &source_taxa = branch_source->aln->getSeqNames();
+                // copyTree reads one keep flag per taxon in source-tree alignment order.
+                string keep_taxon(source_taxa.size(), 0);
+                for (size_t id = 0; id < source_taxa.size(); ++id)
+                    keep_taxon[id] = evaluated_taxa.count(source_taxa[id]);
 
-                sub_tree2 = new PhyloTree();
-                //if (tree2_seqs.size() != inter_seqs.size() || (!remove_empty_seq && tree2_seqs.size() < ntaxa)) {
-                    if (remove_empty_seq) {
-                        for (int l = 0; l < tree2_seqs.size(); l++) {
-                            if (inter_seqs.find(tree2_seqs[l]) != inter_seqs.end()) {
-                                inter_seqs_set[l] = 1;
-                            }
-                        }
-                    } else {
-                        for (int l = 0; l < ntaxa; l++) {
-                            if (inter_seqs.find(taxa_names[l]) != inter_seqs.end()) {
-                                inter_seqs_set[l] = 1;
-                            }
-                        }
-                    }
+                PhyloTree *sub_tree2 = new PhyloTree();
+                sub_tree2->copyTree(branch_source, keep_taxon);
+                if (extend_tree && linked_lengths)
+                    sub_tree2->scaleLength(tree->part_info[part_indices[k]].part_rate);
 
-                    sub_tree2->copyTree(tree2, inter_seqs_set);
-                    if (!tree2->getModel()->isReversible()) {
-                        sub_tree2->nodeNum = 2 * sub_tree2->leafNum -2;
-                    }
-               // } else {
-                //    sub_tree2->copyTree(tree2);
-                //}
+                ModelFactory *fitted = tree2->getModelFactory();
+                unique_ptr<ModelFactory> data_asc;
+                if (fitted->getASC() != ASC_NONE && sub_tree1_aln != tree2->aln)
+                    data_asc = makeMarginalAscFactory(*fitted, *sub_tree1_aln, gappy_case);
 
                 if (gappy_case) {
                     // too few taxa for likelihood kernel; add a gappy taxon with all-unknown states
@@ -544,7 +560,7 @@ double PartitionModel::computeMarginalLhForPartitions(vector<int> &part_indices,
                     // add a gappy taxon with 0 branch length to the sub_tree
                     Node *inter_node = sub_tree2->newNode();
                     Node *gappy_taxon = sub_tree2->newNode(-1, "gappy_seq");
-                    string first_seq = *inter_seqs.begin();
+                    string first_seq = *evaluated_taxa.begin();
                     Node *node1 = sub_tree2->findLeafName(first_seq);
                     Node *node2 = node1->neighbors[0]->node;
                     double half_branch = node1->neighbors[0]->length / 2.0;
@@ -563,10 +579,8 @@ double PartitionModel::computeMarginalLhForPartitions(vector<int> &part_indices,
 
                 // link sub_tree2 and sub_tree1_aln
                 sub_tree2->setAlignment(sub_tree1_aln);
-                sub_tree2->setRootNode(tree2->params->root);
-                sub_tree2->setModelFactory(tree2->getModelFactory());
-                //sub_tree2->setModel(tree2->getModel());
-                //sub_tree2->setRate(tree2->getRate());
+                sub_tree2->setRootNode(nullptr);
+                sub_tree2->setModelFactory(data_asc ? data_asc.get() : fitted);
                 sub_tree2->setParams(tree2->params);
                 sub_tree2->optimize_by_newton = tree2->params->optimize_by_newton;
                 sub_tree2->setLikelihoodKernel(tree2->params->SSE);
@@ -580,47 +594,9 @@ double PartitionModel::computeMarginalLhForPartitions(vector<int> &part_indices,
                 double *ptn_lh_array = new double [nptn];
                 sub_tree2->computeLikelihood(ptn_lh_array);
 
-                //compute site log-likelihood
-                if (tree1_seqs.size() != inter_seqs.size()) {
-                    //for sequences only appears in tree1, calculate the state frequencies based on the model in tree2
-                    for (int l = 0; l < tree1_nptn; l++) {
-                        int ptn_id = sub_tree1_aln->getPatternID(ptn_rep_site[l]);
-                        double site_lh = ptn_lh_array[ptn_id];
-                        Pattern p = tree1_aln->at(l);
-
-                        for (int missing_id: missing_seqs_id) {
-                            int char_id = p[missing_id];
-                            if (char_id  < n_states) {
-                                site_lh += log_state_freq[char_id];
-                            } else {
-                                // compute ambiguous frequencies
-                                if (seqtype == SEQ_DNA) {
-                                    int cstate = char_id - n_states + 1;
-                                    double amb_freq = 0;
-                                    for (int m = 0; m < n_states; m++) {
-                                        if ((cstate) & (1 << m)) {
-                                            amb_freq += state_freq[m];
-                                        }
-                                    }
-                                    site_lh += log(amb_freq);
-                                } else if (seqtype == SEQ_PROTEIN) {
-                                    if (char_id < 23) {
-                                        int cstate = char_id - n_states;
-                                        double amb_freq = 0;
-                                        amb_freq += state_freq[ambi_aa[cstate*2]];
-                                        amb_freq += state_freq[ambi_aa[cstate*2+1]];
-                                        site_lh += log(amb_freq);
-                                    }
-                                }
-                            }
-                        }
-                        lh_array[tree1_nptn * k + l] = site_lh;
-                    }
-                } else {
-                    for (int l = 0; l < tree1_nptn; l++) {
-                        int ptn_id = sub_tree1_aln->getPatternID(ptn_rep_site[l]);
-                        lh_array[tree1_nptn * k + l] = ptn_lh_array[ptn_id];
-                    }
+                for (int l = 0; l < tree1_nptn; l++) {
+                    int ptn_id = sub_tree1_aln->getPatternID(ptn_rep_site[l]);
+                    lh_column[l] = ptn_lh_array[ptn_id];
                 }
 
                 //release memory
@@ -632,15 +608,25 @@ double PartitionModel::computeMarginalLhForPartitions(vector<int> &part_indices,
                 delete sub_tree2;
                 delete[] ptn_lh_array;
             } else {
-                // case when the intersection of taxon sets is 0 or 1 (reversible model)
-                // all taxa use state frequencies only
-                for (int l = 0; l < tree1_nptn; l++) {
-                    double site_lh = 0.0;
-                    Pattern p = tree1_aln->at(l);
+                // With no evaluable tree (such as 1 shared taxon by tree1 and tree2), use the model frequencies for all data taxa.
+                std::fill_n(lh_column, tree1_nptn, 0.0);
+                frequency_only_ids.clear();
+                for (const string &seq_name : tree1_seqs)
+                    frequency_only_ids.push_back(tree1_aln->getSeqID(seq_name));
+            }
 
-                    for (string seq_name : tree1_seqs) {
-                        int missing_id = tree1_aln->getSeqID(seq_name);
-                        int char_id = p[missing_id];
+            if (!frequency_only_ids.empty()) {
+                const int n_states = tree2->getModel()->num_states;
+                vector<double> state_freq(n_states), log_state_freq;
+                tree2->getModel()->getStateFrequency(state_freq.data());
+                for (double freq : state_freq)
+                    log_state_freq.push_back(log(freq));
+
+                for (int l = 0; l < tree1_nptn; l++) {
+                    double &site_lh = lh_column[l];
+                    const Pattern &p = tree1_aln->at(l);
+                    for (int seq_id : frequency_only_ids) {
+                        int char_id = p[seq_id];
                         if (char_id < n_states) {
                             site_lh += log_state_freq[char_id];
                         } else {
@@ -665,46 +651,39 @@ double PartitionModel::computeMarginalLhForPartitions(vector<int> &part_indices,
                             }
                         }
                     }
-                    lh_array[tree1_nptn * k + l] = site_lh;
                 }
             }
-            delete[] state_freq;
         }
 
-    // store freshly-computed cacheable columns
-    if (maic_cache) {
-        for (int t = 0; t < (int)todo.size(); t++) {
-            int j = todo[t].first, k = todo[t].second;
-            if (col_cacheable[j][k]) {
-                (*maic_cache)[tree->at(part_indices[j])->aln->name + '\x01' + tree->at(part_indices[k])->aln->name]
-                    .assign(lh_arrays[j] + (size_t)nptn_arr[j]*k, lh_arrays[j] + (size_t)nptn_arr[j]*(k+1));
-            }
-        }
-    }
-
-    // compute marginal likelihood over classes, per pattern, weighted by pattern frequency
+    // Mix the model columns in their original order, visiting contiguous patterns in each column.
+    vector<double> partition_lh(nparts);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic) if(maic_cache && tree->num_threads > 1)
+#endif
     for (int j = 0; j < nparts; j++) {
-        Alignment *tree1_aln = tree->at(part_indices[j])->aln;
-        int tree1_nptn = nptn_arr[j];
-        double *lh_array = lh_arrays[j];
-        double mix_lh_partition = 0.0;
-        for (int l = 0; l < tree1_nptn; l++) {
-            double weighted_lh, max_lh, mix_lh_site;
-            int ptn_freq = tree1_aln->at(l).frequency;
-            for (int k = 0; k < nparts; k++) {
-                weighted_lh = log_weight_array[k]+lh_array[tree1_nptn*k+l];
-                if (k == 0) max_lh = weighted_lh;
-                else if (weighted_lh > max_lh) max_lh = weighted_lh;
-            }
-            double mix_lh_site_original = 0.0;
-            for (int k = 0; k < nparts; k++)
-                mix_lh_site_original += exp(log_weight_array[k]+lh_array[tree1_nptn*k+l]-max_lh);
-            mix_lh_site = max_lh + log(mix_lh_site_original);
-            mix_lh_partition += mix_lh_site * ptn_freq;
+        Alignment *data_aln = tree->at(part_indices[j])->aln;
+        int nptn = nptn_arr[j];
+        vector<double> max_lh(nptn), sum_lh(nptn, 0.0);
+        for (int l = 0; l < nptn; ++l)
+            max_lh[l] = log_weight_array[0] + columns[j][0][l];
+        for (int k = 1; k < nparts; ++k) {
+            const double *column = columns[j][k];
+            for (int l = 0; l < nptn; ++l)
+                max_lh[l] = max(max_lh[l], log_weight_array[k] + column[l]);
         }
-        mix_lh += mix_lh_partition;
-        delete[] lh_arrays[j];
+        for (int k = 0; k < nparts; ++k) {
+            const double *column = columns[j][k];
+            for (int l = 0; l < nptn; ++l)
+                sum_lh[l] += exp(log_weight_array[k] + column[l] - max_lh[l]);
+        }
+        double total = 0.0;
+        for (int l = 0; l < nptn; ++l)
+            total += (max_lh[l] + log(sum_lh[l])) * data_aln->at(l).frequency;
+        partition_lh[j] = total;
     }
+    double mix_lh = 0.0;
+    for (double part_lh : partition_lh)
+        mix_lh += part_lh;
     return mix_lh;
 }
 
@@ -980,4 +959,82 @@ bool PartitionModel::isUnstableParameters() {
 			return true;
 		}
 	return false;
+}
+
+/****************************************************/
+/* maic computation functions for edge-unlink model */
+/****************************************************/
+
+// Return the first rank, last rank and count of tree2 taxa on the node side of this edge.
+// Group edges with the same observed taxa on that side: they form one path when
+// the tree is pruned to tree2 taxa. Use the same ranks on both trees to match paths.
+PartitionModel::TreeClade PartitionModel::collectTreeBranchPath(
+        Node *node, Node *parent, const map<string, int> &ranks, map<TreeClade, TreePath> &paths) {
+    int first = ranks.size(), last = -1, count = 0;
+    if (node->isLeaf()) {
+        auto rank = ranks.find(node->name);
+        if (rank != ranks.end()) {
+            first = last = rank->second;
+            count = 1;
+        }
+    }
+    FOR_NEIGHBOR_IT(node, parent, it) {
+        auto child = collectTreeBranchPath((*it)->node, node, ranks, paths);
+        first = min(first, get<0>(child));
+        last = max(last, get<1>(child));
+        count += get<2>(child);
+    }
+    auto clade = make_tuple(first, last, count);
+    if (parent && count > 0 && count < ranks.size())
+        paths[clade].emplace_back(parent, node);
+    return clade;
+}
+
+// [-Q and mAIC] Extend the model partition tree (tree 2) to all taxa before pruning it for a data partition.
+// Only taxa observed in the model partition constrain its fitted branch lengths.
+unique_ptr<PhyloTree> PartitionModel::extendUnlinkedTree(PhyloSuperTree *reference, PhyloTree *tree2,
+                                                         const set<string> &tree2_taxa) {
+    unique_ptr<PhyloTree> full_tree(new PhyloTree);
+    string all_taxa(reference->aln->getNSeq(), 1);
+    full_tree->copyTree(reference, all_taxa);
+    full_tree->setAlignment(reference->aln);
+    if (reference->rescale_codon_brlen && tree2->aln->seq_type == SEQ_CODON)
+        full_tree->scaleLength(3.0);
+
+    //rank the full_tree leafs by tree2_taxa
+    Node *anchor = full_tree->findLeafName(*tree2_taxa.begin());
+    NodeVector leaves;
+    full_tree->getTaxa(leaves, anchor);
+    map<string, int> ranks;
+    for (Node *leaf : leaves) {
+        if (tree2_taxa.count(leaf->name) || (tree2->rooted && leaf->name == ROOT_NAME)) {
+            int rank = ranks.size();
+            ranks.emplace(leaf->name, rank);
+        }
+    }
+
+    // Match fitted tree2 branches to paths on the full reference tree using tree2 taxa.
+    // copy the branch lengths of branches only exit in full tree
+    // scale the branch lengths that "cut" by adding a new branch on them.
+    map<TreeClade, TreePath> reference_paths, tree2_paths;
+    collectTreeBranchPath(anchor, nullptr, ranks, reference_paths);
+    collectTreeBranchPath(tree2->findLeafName(anchor->name), nullptr, ranks, tree2_paths);
+
+    for (const auto &entry : tree2_paths) {
+        const TreePath &reference_path = reference_paths.at(entry.first);
+
+        double tree2_length = 0.0, reference_length = 0.0;
+        for (const Branch &b : entry.second)
+            tree2_length += b.first->findNeighbor(b.second)->length;
+        for (const Branch &b : reference_path)
+            reference_length += b.first->findNeighbor(b.second)->length;
+        for (const Branch &b : reference_path) {
+            Neighbor *forward = b.first->findNeighbor(b.second);
+            // A zero-length reference path has no relative weights.
+            double fraction = reference_length > 0.0 ? forward->length / reference_length
+                                                     : 1.0 / reference_path.size();
+            forward->length = b.second->findNeighbor(b.first)->length = tree2_length * fraction;
+        }
+    }
+    return full_tree;
 }

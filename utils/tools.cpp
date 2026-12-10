@@ -2224,13 +2224,26 @@ void parseArg(int argc, char *argv[], Params &params) {
                 continue;
             }
 
+            if (strcmp(argv[cnt], "--merge-metric") == 0) {
+                if (++cnt >= argc)
+                    throw "Use --merge-metric tree|logtree|freq|subst|sites|alpha (comma-separated)";
+                params.partfinder_metrics.clear();
+                convert_string_vec(argv[cnt], params.partfinder_metrics);
+                if (params.partfinder_metrics.empty())
+                    throw "Specify at least one --merge-metric";
+                for (const string &metric : params.partfinder_metrics)
+                    if (metric != "tree" && metric != "logtree" && metric != "freq" &&
+                        metric != "subst" && metric != "sites" && metric != "alpha")
+                        throw "Unknown --merge-metric (use tree,logtree,freq,subst,sites,alpha)";
+                continue;
+            }
             if (strcmp(argv[cnt], "--merge-log-rate") == 0) {
-                params.partfinder_log_rate = true;
+                params.partfinder_metrics = {"tree", "logtree"};
                 continue;
             }
 
             if (strcmp(argv[cnt], "--merge-normal-rate") == 0) {
-                params.partfinder_log_rate = false;
+                params.partfinder_metrics = {"tree"};
                 continue;
             }
 
@@ -5971,6 +5984,9 @@ void usage_iqtree(char* argv[], bool full_command) {
     << "  --merge-rate 1|all   Use only 1 or all rate heterogeneity (default: 1)" << endl
     << "  --merge-rate STR,..." << endl
     << "                       Comma-separated rate list for merging" << endl
+    << "  --merge-metric LIST  Shortlist by tree,logtree,freq,subst,sites,alpha (union)" << endl
+    << "                       Default: freq for mAIC, tree,logtree otherwise" << endl
+    << "                       subst: exchangeabilities; sites: smallest combined site count" << endl
     << "  --rcluster NUM       Percentage of partition pairs for rcluster algorithm" << endl
     << "  --rclusterf NUM      Percentage of partition pairs for rclusterf algorithm" << endl
     << "  --rcluster-max NUM   Max number of partition pairs (default: 10*partitions)" << endl
@@ -7199,7 +7215,7 @@ void Params::setDefault() {
     partition_merge = MERGE_NONE;
     merge_models = "1";
     merge_rates = "1";
-    partfinder_log_rate = true;
+    partfinder_metrics.clear();
     marginal_lh_aic = false;
 
     sequence_type = nullptr;

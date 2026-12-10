@@ -20,6 +20,10 @@
 #ifndef PARTITIONMODEL_H
 #define PARTITIONMODEL_H
 
+#include <map>
+#include <memory>
+#include <tuple>
+
 #include "tree/phylosupertree.h"
 #include "tree/phylosuperhmm.h"
 #include "modelfactory.h"
@@ -145,7 +149,7 @@ public:
     double computeMarginalLhForPartitions(vector<int> &part_indices, bool remove_empty_seq);
 
     // mAIC merge-phase cache (all set by PartitionFinder; nullptr = caching off, original path).
-    // maic_cache : per-(data block, class block) site-lh columns, keyed "data\x01class".
+    // maic_cache : site-likelihood columns keyed by "<data partition>\x01<model partition>".
     // maic_blocks: only columns whose both blocks are in here (current-scheme blocks) are cached;
     //              candidate merged blocks aren't, so their columns are computed but not stored.
     map<string, vector<double> > *maic_cache = nullptr;
@@ -210,6 +214,18 @@ protected:
         @return TRUE if parameters are changed, FALSE otherwise (2015-10-20)
      */
     virtual bool getVariables(double *variables);
+
+private:
+    // Start both traversals at the same observed leaf. In reference-tree traversal order,
+    // the observed descendants of each directed edge are a contiguous interval.
+    // Including the count distinguishes a conflicting, non-contiguous fitted clade.
+    using TreeClade = tuple<int, int, int>; // first rank, last rank, leaf count
+    using TreePath = BranchVector;           // branches that form one path after pruning
+
+    static TreeClade collectTreeBranchPath(Node *node, Node *parent, const map<string, int> &ranks,
+                                           map<TreeClade, TreePath> &paths);
+    static unique_ptr<PhyloTree> extendUnlinkedTree(PhyloSuperTree *reference, PhyloTree *tree2,
+                                                    const set<string> &tree2_taxa);
 
 };
 
