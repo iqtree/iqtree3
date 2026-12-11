@@ -20,6 +20,7 @@
 #include "modelmarkov.h"
 #include <stdlib.h>
 #include <string.h>
+#include "modeldna.h"
 #include "modelliemarkov.h"
 #include "modelunrest.h"
 
@@ -242,7 +243,18 @@ string ModelMarkov::getName() {
   // MDW note to Minh for code review: I don't really understand what getName()
   // is used for. I've tried to keep the old behaviour while adding
   // the new freq_types, but give this change extra attention please.
-    return name+freqTypeString(getFreqType(), phylo_tree->aln->seq_type, false);
+    const SeqType seq_type = phylo_tree->aln->seq_type;
+    const StateFreqType freq = getFreqType();
+    if (seq_type == SEQ_DNA && freq == FREQ_EQUAL) {
+        string full_name, rate_type;
+        StateFreqType default_freq;
+        getDNAModelInfo(name, full_name, rate_type, default_freq);
+        // Keep +FQ when a bare model name would select unequal frequencies.
+        if (default_freq == FREQ_ESTIMATE ||
+            (name.size() == 6 && name.find_first_not_of("0123456789") == string::npos))
+            return name + "+FQ";
+    }
+    return name + freqTypeString(freq, seq_type, false);
   /*
 	if (getFreqType() == FREQ_EMPIRICAL)
 		return name + "+F";

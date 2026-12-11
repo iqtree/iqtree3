@@ -7640,7 +7640,7 @@ struct sort_by_ind {
 };
 
 // every model_record consists of four items: model+freq name, model name, freq name and substitution rate code.
-// For example, for JC model: {JC, JC, FQ, 000000}; for GTR+FQ model: {GTR, GTR, FQ, 012345}; for GTR+FO model: {GTR+FO, GTR, FO, 012345}
+// For example, JC: {JC, JC, FQ, 000000}; GTR+FQ: {GTR+FQ, GTR, FQ, 012345}.
 struct model_record {
     string model_freq;
     string model;
@@ -7704,7 +7704,7 @@ map<string, vector<string> > generateNestNetwork(StrVector model_names, StrVecto
             model_freq_names.push_back(model_record(new_model_name,model_names[i],"+FQ", rate_type));
         } else {
             for (j = 0; j < freq_names.size(); j++) {
-                if (freq_names[j] == "+FQ") {
+                if (freq_names[j] == "+FQ" && freq != FREQ_ESTIMATE) {
                     model_freq_names.push_back(model_record(new_model_name,model_names[i],freq_names[j], rate_type));
                 } else {
                     model_freq_names.push_back(model_record(new_model_name+freq_names[j],model_names[i],freq_names[j], rate_type));
