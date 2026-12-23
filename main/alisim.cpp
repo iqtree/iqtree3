@@ -988,8 +988,8 @@ void generateMultipleAlignmentsFromSingleTree(AliSimulator *super_alisimulator, 
                         ancestral_sequence_current_tree[j] = ancestral_sequence[site_ids[j]];
                 }
                 
-                // stree->part_info[part].part_rate
-                double partition_rate = super_tree->params->partition_type == BRLEN_SCALE ? super_tree->part_info[partition_index].part_rate:1;
+                // in inference mode, the partition trees were already scaled by part_rate (see PhyloSuperTreePlen::mapTrees())
+                double partition_rate = (super_tree->params->partition_type == BRLEN_SCALE && !super_tree->params->alisim_inference_mode) ? super_tree->part_info[partition_index].part_rate:1;
                 // generate alignment for the current tree/partition
                 AliSimulator* partition_simulator = new AliSimulator(super_tree->params, current_tree, expected_num_states_current_tree, partition_rate);
                 generatePartitionAlignmentFromSingleSimulator(partition_simulator, ancestral_sequence_current_tree, input_msa, site_locked_vec);
