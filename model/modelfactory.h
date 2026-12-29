@@ -299,23 +299,21 @@ public:
      compute the mixture-based log-likelihood for mAIC, mAICc, mBIC calculation.
      @param remove_empty_seq whether remove empty sequences when partition model estimation
      */
-    virtual double computeMarginalLh(bool remove_empty_seq) {return 0.0;}
+    virtual double computeMarginalLh(bool remove_empty_seq, MaicMissingTaxa method) {return 0.0;}
 
-    /**
-     return the marginal log-likelihood for mAIC, computing (and caching) it on the first call.
-     @param remove_empty_seq whether remove empty sequences when partition model estimation
-     */
-    double getMarginalLh(bool remove_empty_seq) {
-        if (!computed_marginal_lh) {
-            marginal_lh = computeMarginalLh(remove_empty_seq);
-            computed_marginal_lh = true;
-        }
-        return marginal_lh;
+    // Cache the final scores separately so reportTree can reuse both calculations.
+    double getMarginalLh(bool remove_empty_seq, MaicMissingTaxa method) {
+        auto key = make_pair(remove_empty_seq, method);
+        auto found = marginal_lh.find(key);
+        if (found != marginal_lh.end())
+            return found->second;
+        double value = computeMarginalLh(remove_empty_seq, method);
+        marginal_lh.emplace(key, value);
+        return value;
     }
 
-    /** cached marginal log-likelihood, valid only when computed_marginal_lh is true */
-    double marginal_lh = 0.0;
-    bool computed_marginal_lh = false;
+private:
+    map<pair<bool, MaicMissingTaxa>, double> marginal_lh;
 
 protected:
 

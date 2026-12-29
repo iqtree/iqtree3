@@ -2198,7 +2198,7 @@ string CandidateModel::evaluateConcatenation(Params &params, SuperAlignment *sup
 }
 
 static bool usesMaicPartRate(const Params &params) {
-    return params.marginal_lh_aic && (params.partition_type == BRLEN_SCALE || params.partition_type == BRLEN_FIX);
+    return params.marginal_lh_aic && params.mergeMaicMethod() == MaicMissingTaxa::Extend;
 }
 
 // The denominator is the unscaled supertree restricted to this block's taxa.
@@ -2317,8 +2317,8 @@ double doKmeansClustering(Params &params, PhyloSuperTree *in_tree,
             delete tree;
             delete aln;
         }
-        // A linked mAIC scheme also needs the model name of each restored block.
-        if (!done_before || usesMaicPartRate(params))
+        // Both mAIC methods need the model name of each restored block.
+        if (!done_before || params.marginal_lh_aic)
             model_names.push_back(best_model.getName());
         lhsum += best_model.logl;
         dfsum += best_model.df;
@@ -4512,7 +4512,7 @@ double PartitionFinder::getmAICforMergeScheme(vector<set<int> > gene_sets, StrVe
         pm->maic_cache = &maic_subcol_cache;
         pm->maic_blocks = &maic_current_blocks;
     }
-    lh_marginal = maic_tree->getModelFactory()->computeMarginalLh(params->remove_empty_seq);
+    lh_marginal = maic_tree->getModelFactory()->computeMarginalLh(params->remove_empty_seq, params->mergeMaicMethod());
     score_maic = computeInformationScore(lh_marginal, df, ssize, MTC_AIC);
 
     // when applying mergePartition(), the newly generated aln must be freed.
@@ -5120,6 +5120,9 @@ DoubleVector PartitionFinder::rankingValues(size_t block, const string &metric) 
  * job_type = 2 : for all merges
  */
 void PartitionFinder::getBestModel(int job_type) {
+    double cpu_time = getCPUTime();
+    double real_time = getRealTime();
+
     vector<pair<int,double> > jobIDs;
     vector<int> currPartJobs; // for partition jobs
 #ifdef _IQTREE_MPI
@@ -5310,6 +5313,11 @@ void PartitionFinder::getBestModel(int job_type) {
     }
 #endif
 
+    cpu_time = getCPUTime() - cpu_time;
+    real_time = getRealTime() - real_time;
+    cout << "CPU time for this round of estimation: " << cpu_time << " seconds (" << convert_time(cpu_time) << ")" << endl;
+    cout << "Wall-clock time for this round of estimation: " << real_time << " seconds (" << convert_time(real_time) << ")" << endl;
+    cout << endl;
 }
 
 #ifdef _IQTREE_MPI
@@ -5478,8 +5486,11 @@ void PartitionFinder::test_PartitionModel() {
         part_algo = "Kmean Algorithm";
 
     ranking_metrics = params->partfinder_metrics;
-    if (ranking_metrics.empty())
-        ranking_metrics = params->marginal_lh_aic ? StrVector{"freq"} : StrVector{"tree", "logtree"};
+    if (ranking_metrics.empty()) {
+        const bool rank_by_frequency =
+            params->marginal_lh_aic && params->maic_missing == MaicMissingTaxa::Extend;
+        ranking_metrics = rank_by_frequency ? StrVector{"freq"} : StrVector{"tree", "logtree"};
+    }
 
     // for greedy algorithm
     if (params->partition_merge == MERGE_GREEDY) {
@@ -5497,6 +5508,8 @@ void PartitionFinder::test_PartitionModel() {
     if (params->partition_merge != MERGE_NONE) {
         // show the parameters for partition finder
         if (params->marginal_lh_aic) {
+            cout << "PartitionFinder mAIC missing taxa: "
+                 << (params->mergeMaicMethod() == MaicMissingTaxa::Extend ? "extend" : "stationary") << endl;
             // cache columns are per-pattern; peak ~ (#blocks + 1) * (total #patterns) doubles
             size_t total_nptn = 0;
             for (int p = 0; p < in_tree->size(); p++)

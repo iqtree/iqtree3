@@ -495,9 +495,10 @@ enum ModelTestCriterion {
     MTC_AIC, MTC_AICC, MTC_BIC, MTC_ALL
 };
 
-/**
- PartitionFinder merging algorithm
- */
+enum class MaicMissingTaxa { Extend, Stationary };
+
+/** PartitionFinder merging algorithm */
+
 enum PartitionMerge {
     MERGE_NONE, MERGE_GREEDY, MERGE_RCLUSTER, MERGE_RCLUSTERF, MERGE_KMEANS
 };
@@ -1044,6 +1045,17 @@ public:
 
     /** use mAIC as partition merging criterion */
     bool marginal_lh_aic;
+
+    /** Missing-taxon treatment used during PartitionFinder mAIC scoring. */
+    MaicMissingTaxa maic_missing;
+
+    bool hasLinkedBranchLengths() const {
+        return partition_type == BRLEN_SCALE || partition_type == BRLEN_FIX;
+    }
+
+    MaicMissingTaxa mergeMaicMethod() const {
+        return hasLinkedBranchLengths() ? maic_missing : MaicMissingTaxa::Stationary;
+    }
     
     /************************************************/
     /******* variables for Terrace analysis *********/

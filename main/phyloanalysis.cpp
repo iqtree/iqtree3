@@ -925,17 +925,16 @@ void reportTree(ofstream &out, Params &params, PhyloTree &tree, double tree_lh, 
 
     // mAIC report
     if (tree.isSuperTree() && params.partition_type != TOPO_UNLINKED) {
-        // compute mAIC/mBIC/mAICc if it is a partition model
-        double mar_lh = tree.getModelFactory()->getMarginalLh(params.remove_empty_seq);
-
-        double mAIC, mAICc, mBIC;
-        computeInformationScores(mar_lh, df, ssize, mAIC, mAICc, mBIC);
-
-        out << endl;
-        out << "Marginal log-likelihood of the tree: " << mar_lh << endl;
-        out << "Marginal Akaike information criterion (mAIC) score: " << mAIC << endl;
-        //out << "Marginal corrected Akaike information criterion (mAICc) score: " << mAICc << endl;
-        //out << "Marginal Bayesian information criterion (mBIC) score: " << mBIC << endl;
+        auto report_maic = [&](MaicMissingTaxa method, const char *label) {
+            double mar_lh = tree.getModelFactory()->getMarginalLh(params.remove_empty_seq, method);
+            double maic = computeInformationScore(mar_lh, df, ssize, MTC_AIC);
+            out << endl;
+            out << "Marginal log-likelihood of the tree (" << label << "): " << mar_lh << endl;
+            out << "Marginal Akaike information criterion (mAIC) score (" << label << "): " << maic << endl;
+        };
+        if (params.hasLinkedBranchLengths())
+            report_maic(MaicMissingTaxa::Extend, "extended partition trees");
+        report_maic(MaicMissingTaxa::Stationary, "stationary frequencies");
     }
 
     if (ssize <= df && main_tree) {
@@ -3999,8 +3998,12 @@ void runTreeReconstruction(Params &params, IQTree* &iqtree) {
     // Pre-compute the marginal log-likelihood (mAIC) here, before the total runtime is
     // reported, so its cost is included in the reported time. reportTree then just loads
     // and prints the cached value like AIC/BIC.
-    if (iqtree->isSuperTree() && params.partition_type != TOPO_UNLINKED)
-        iqtree->getModelFactory()->getMarginalLh(params.remove_empty_seq);
+    if (iqtree->isSuperTree() && params.partition_type != TOPO_UNLINKED) {
+        ModelFactory *factory = iqtree->getModelFactory();
+        if (params.hasLinkedBranchLengths())
+            factory->getMarginalLh(params.remove_empty_seq, MaicMissingTaxa::Extend);
+        factory->getMarginalLh(params.remove_empty_seq, MaicMissingTaxa::Stationary);
+    }
 
     printFinalSearchInfo(params, *iqtree, search_cpu_time, search_real_time);
 

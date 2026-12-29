@@ -22,7 +22,6 @@
 
 #include <map>
 #include <memory>
-#include <tuple>
 
 #include "tree/phylosupertree.h"
 #include "tree/phylosuperhmm.h"
@@ -137,7 +136,7 @@ public:
      @param remove_empty_seq whether remove empty sequences when partition model estimation
      @return marginal log-likelihood summed across data type groups
      */
-    virtual double computeMarginalLh(bool remove_empty_seq);
+    double computeMarginalLh(bool remove_empty_seq, MaicMissingTaxa method) override;
 
     /**
      compute the marginal log-likelihood for a subset of partitions.
@@ -146,7 +145,8 @@ public:
      @param remove_empty_seq whether remove empty sequences when partition model estimation
      @return marginal log-likelihood for the given partitions
      */
-    double computeMarginalLhForPartitions(vector<int> &part_indices, bool remove_empty_seq);
+    double computeMarginalLhForPartitions(vector<int> &part_indices, bool remove_empty_seq,
+                                          MaicMissingTaxa method);
 
     // mAIC merge-phase cache (all set by PartitionFinder; nullptr = caching off, original path).
     // maic_cache : site-likelihood columns keyed by "<data partition>\x01<model partition>".
@@ -214,18 +214,6 @@ protected:
         @return TRUE if parameters are changed, FALSE otherwise (2015-10-20)
      */
     virtual bool getVariables(double *variables);
-
-private:
-    // Start both traversals at the same observed leaf. In reference-tree traversal order,
-    // the observed descendants of each directed edge are a contiguous interval.
-    // Including the count distinguishes a conflicting, non-contiguous fitted clade.
-    using TreeClade = tuple<int, int, int>; // first rank, last rank, leaf count
-    using TreePath = BranchVector;           // branches that form one path after pruning
-
-    static TreeClade collectTreeBranchPath(Node *node, Node *parent, const map<string, int> &ranks,
-                                           map<TreeClade, TreePath> &paths);
-    static unique_ptr<PhyloTree> extendUnlinkedTree(PhyloSuperTree *reference, PhyloTree *tree2,
-                                                    const set<string> &tree2_taxa);
 
 };
 

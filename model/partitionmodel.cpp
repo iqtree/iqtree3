@@ -363,7 +363,8 @@ static unique_ptr<ModelFactory> makeMarginalAscFactory(ModelFactory &fitted, Ali
     return dest;
 }
 
-double PartitionModel::computeMarginalLhForPartitions(vector<int> &part_indices, bool remove_empty_seq) {
+double PartitionModel::computeMarginalLhForPartitions(vector<int> &part_indices, bool remove_empty_seq,
+                                                       MaicMissingTaxa method) {
     PhyloSuperTree *tree = (PhyloSuperTree*)site_rate->getTree();
     int nparts = part_indices.size();
 
@@ -396,9 +397,6 @@ double PartitionModel::computeMarginalLhForPartitions(vector<int> &part_indices,
     //get sets of taxa for each partition tree in advance
     vector<StrVector> t_seqs_vec_array(nparts);
     vector<set<string> > t_seqs_set_array(nparts);
-    const bool linked_lengths = tree->params->partition_type == BRLEN_SCALE ||
-                                tree->params->partition_type == BRLEN_FIX;
-
     if (remove_empty_seq) {
         for (int j = 0; j < nparts; j++) {
             PhyloTree *t = tree->at(part_indices[j]);
@@ -468,21 +466,6 @@ double PartitionModel::computeMarginalLhForPartitions(vector<int> &part_indices,
         }
     }
 
-    // (Unlinked model only) Build each model partition tree (tree 2) once if a pending tree1 needs extra taxa.
-    vector<unique_ptr<PhyloTree>> extended_trees(nparts);
-    if (tree->params->partition_type == BRLEN_OPTIMIZE) {
-        for (const auto &column : todo) {
-            int k = column.second;
-            const auto &tree1_taxa = t_seqs_set_array[column.first];
-            const auto &tree2_taxa = t_seqs_set_array[k];
-            if (extended_trees[k] || includes(tree2_taxa.begin(), tree2_taxa.end(),
-                                              tree1_taxa.begin(), tree1_taxa.end()))
-                continue;
-            PhyloTree *tree2 = tree->at(part_indices[k]);
-            extended_trees[k] = extendUnlinkedTree(tree, tree2, tree2_taxa);
-        }
-    }
-
     // In each pending (j, k) pair, j supplies the data and k supplies the model and tree.
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) if(tree->num_threads > 1)
@@ -505,8 +488,7 @@ double PartitionModel::computeMarginalLhForPartitions(vector<int> &part_indices,
             for (const string &seq_name : tree1_seqs) {
                 int seq_id = tree1_aln->getSeqID(seq_name);
                 if (!tree2_taxa.count(seq_name)) {
-                    // Separate partition topologies (-S) have no shared reference tree.
-                    if (tree->params->partition_type == TOPO_UNLINKED) {
+                    if (method == MaicMissingTaxa::Stationary) {
                         frequency_only_ids.push_back(seq_id);
                         continue;
                     }
@@ -530,9 +512,9 @@ double PartitionModel::computeMarginalLhForPartitions(vector<int> &part_indices,
                     ? tree1_aln->extractSubAlignment(evaluated_ids, 0, 0, nullptr, false)
                     : tree1_aln;
 
-                PhyloTree *branch_source = tree2;
-                if (extend_tree)
-                    branch_source = linked_lengths ? tree : extended_trees[k].get(); //for linked and proportional model, copy the supertree and scale; for unlinked model, copy the editted tree
+                // The fitted partition tree already includes its rate. Only scale
+                // when projecting the shared tree onto the data partition.
+                PhyloTree *branch_source = extend_tree ? tree : tree2;
                 const StrVector &source_taxa = branch_source->aln->getSeqNames();
                 // copyTree reads one keep flag per taxon in source-tree alignment order.
                 string keep_taxon(source_taxa.size(), 0);
@@ -541,7 +523,7 @@ double PartitionModel::computeMarginalLhForPartitions(vector<int> &part_indices,
 
                 PhyloTree *sub_tree2 = new PhyloTree();
                 sub_tree2->copyTree(branch_source, keep_taxon);
-                if (extend_tree && linked_lengths)
+                if (extend_tree)
                     sub_tree2->scaleLength(tree->part_info[part_indices[k]].part_rate);
 
                 ModelFactory *fitted = tree2->getModelFactory();
@@ -687,7 +669,7 @@ double PartitionModel::computeMarginalLhForPartitions(vector<int> &part_indices,
     return mix_lh;
 }
 
-double PartitionModel::computeMarginalLh(bool remove_empty_seq) {
+double PartitionModel::computeMarginalLh(bool remove_empty_seq, MaicMissingTaxa method) {
     PhyloSuperTree *tree = (PhyloSuperTree*)site_rate->getTree();
     int ntrees = tree->size();
 
@@ -703,7 +685,7 @@ double PartitionModel::computeMarginalLh(bool remove_empty_seq) {
     double total_marginal_lh = 0.0;
     for (auto &group_pair : seqtype_groups) {
         vector<int> &group_indices = group_pair.second;
-        total_marginal_lh += computeMarginalLhForPartitions(group_indices, remove_empty_seq);
+        total_marginal_lh += computeMarginalLhForPartitions(group_indices, remove_empty_seq, method);
     }
 
     return total_marginal_lh;
@@ -959,82 +941,4 @@ bool PartitionModel::isUnstableParameters() {
 			return true;
 		}
 	return false;
-}
-
-/****************************************************/
-/* maic computation functions for edge-unlink model */
-/****************************************************/
-
-// Return the first rank, last rank and count of tree2 taxa on the node side of this edge.
-// Group edges with the same observed taxa on that side: they form one path when
-// the tree is pruned to tree2 taxa. Use the same ranks on both trees to match paths.
-PartitionModel::TreeClade PartitionModel::collectTreeBranchPath(
-        Node *node, Node *parent, const map<string, int> &ranks, map<TreeClade, TreePath> &paths) {
-    int first = ranks.size(), last = -1, count = 0;
-    if (node->isLeaf()) {
-        auto rank = ranks.find(node->name);
-        if (rank != ranks.end()) {
-            first = last = rank->second;
-            count = 1;
-        }
-    }
-    FOR_NEIGHBOR_IT(node, parent, it) {
-        auto child = collectTreeBranchPath((*it)->node, node, ranks, paths);
-        first = min(first, get<0>(child));
-        last = max(last, get<1>(child));
-        count += get<2>(child);
-    }
-    auto clade = make_tuple(first, last, count);
-    if (parent && count > 0 && count < ranks.size())
-        paths[clade].emplace_back(parent, node);
-    return clade;
-}
-
-// [-Q and mAIC] Extend the model partition tree (tree 2) to all taxa before pruning it for a data partition.
-// Only taxa observed in the model partition constrain its fitted branch lengths.
-unique_ptr<PhyloTree> PartitionModel::extendUnlinkedTree(PhyloSuperTree *reference, PhyloTree *tree2,
-                                                         const set<string> &tree2_taxa) {
-    unique_ptr<PhyloTree> full_tree(new PhyloTree);
-    string all_taxa(reference->aln->getNSeq(), 1);
-    full_tree->copyTree(reference, all_taxa);
-    full_tree->setAlignment(reference->aln);
-    if (reference->rescale_codon_brlen && tree2->aln->seq_type == SEQ_CODON)
-        full_tree->scaleLength(3.0);
-
-    //rank the full_tree leafs by tree2_taxa
-    Node *anchor = full_tree->findLeafName(*tree2_taxa.begin());
-    NodeVector leaves;
-    full_tree->getTaxa(leaves, anchor);
-    map<string, int> ranks;
-    for (Node *leaf : leaves) {
-        if (tree2_taxa.count(leaf->name) || (tree2->rooted && leaf->name == ROOT_NAME)) {
-            int rank = ranks.size();
-            ranks.emplace(leaf->name, rank);
-        }
-    }
-
-    // Match fitted tree2 branches to paths on the full reference tree using tree2 taxa.
-    // copy the branch lengths of branches only exit in full tree
-    // scale the branch lengths that "cut" by adding a new branch on them.
-    map<TreeClade, TreePath> reference_paths, tree2_paths;
-    collectTreeBranchPath(anchor, nullptr, ranks, reference_paths);
-    collectTreeBranchPath(tree2->findLeafName(anchor->name), nullptr, ranks, tree2_paths);
-
-    for (const auto &entry : tree2_paths) {
-        const TreePath &reference_path = reference_paths.at(entry.first);
-
-        double tree2_length = 0.0, reference_length = 0.0;
-        for (const Branch &b : entry.second)
-            tree2_length += b.first->findNeighbor(b.second)->length;
-        for (const Branch &b : reference_path)
-            reference_length += b.first->findNeighbor(b.second)->length;
-        for (const Branch &b : reference_path) {
-            Neighbor *forward = b.first->findNeighbor(b.second);
-            // A zero-length reference path has no relative weights.
-            double fraction = reference_length > 0.0 ? forward->length / reference_length
-                                                     : 1.0 / reference_path.size();
-            forward->length = b.second->findNeighbor(b.first)->length = tree2_length * fraction;
-        }
-    }
-    return full_tree;
 }

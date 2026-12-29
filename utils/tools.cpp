@@ -4573,7 +4573,7 @@ void parseArg(int argc, char *argv[], Params &params) {
 			if (strcmp(argv[cnt], "-merit") == 0 || strcmp(argv[cnt], "--merit") == 0) {
                 cnt++;
 				if (cnt >= argc)
-					throw "Use -merit AIC|AICC|BIC|mAIC";
+					throw "Use --merit AIC|AICc|BIC|mAIC|mAIC_stat_freq";
                 if (strcmp(argv[cnt], "AIC") == 0) {
                     params.model_test_criterion = MTC_AIC;
                     params.marginal_lh_aic = false;
@@ -4583,14 +4583,14 @@ void parseArg(int argc, char *argv[], Params &params) {
                 } else if (strcmp(argv[cnt], "BIC") == 0) {
                     params.model_test_criterion = MTC_BIC;
                     params.marginal_lh_aic = false;
-                } else if (strcmp(argv[cnt], "mAIC") == 0) {
+                } else if (strcmp(argv[cnt], "mAIC") == 0 || strcmp(argv[cnt], "mAIC_stat_freq") == 0 ||
+                           strcmp(argv[cnt], "mAIC+BIC") == 0) {
                     params.marginal_lh_aic = true;
-                    params.model_test_criterion = MTC_AIC;
-                } else if (strcmp(argv[cnt], "mAIC+BIC") == 0) {
-                    params.marginal_lh_aic = true;
-                    params.model_test_criterion = MTC_BIC;
+                    params.maic_missing = strcmp(argv[cnt], "mAIC_stat_freq") == 0
+                        ? MaicMissingTaxa::Stationary : MaicMissingTaxa::Extend;
+                    params.model_test_criterion = strcmp(argv[cnt], "mAIC+BIC") == 0 ? MTC_BIC : MTC_AIC;
                 } else {
-                    throw "Use -merit AIC|AICC|BIC|mAIC";
+                    throw "Use --merit AIC|AICc|BIC|mAIC|mAIC_stat_freq";
                 }
 				continue;
 			}
@@ -5933,10 +5933,11 @@ void usage_iqtree(char* argv[], bool full_command) {
     << "                       (e.g. -mrate E,I,G,I+G,R is used for -m MF)" << endl
     << "  --cmin NUM           Min categories for FreeRate model [+R] (default: 2)" << endl
     << "  --cmax NUM           Max categories for FreeRate model [+R] (default: 10)" << endl
-    << "  --merit AIC|AICc|BIC|mAIC" << endl
-    << "                       Akaike|Bayesian information criterion (default: BIC)" << endl
-    << "                       mAIC uses the marginal AIC to merge partitions in partition models" << endl
-//            << "  -msep                Perform model selection and then rate selection" << endl
+    << "  --merit AIC|AICc|BIC|mAIC|mAIC_stat_freq" << endl
+    << "                       Model selection criterion (default: BIC)" << endl
+    << "                       mAIC uses extended partition trees with -p/-q" << endl
+    << "                       mAIC_stat_freq uses stationary frequencies for missing taxa" << endl
+    << "                       With -Q both mAIC options use stationary frequencies" << endl
     << "  --mtree              Perform full tree search for every model" << endl
     << "  --madd STR,...       List of mixture models to consider" << endl
     << "  --mdef FILE          Model definition NEXUS file (see Manual)" << endl
@@ -5953,7 +5954,7 @@ void usage_iqtree(char* argv[], bool full_command) {
     << "  --merge-rate STR,..." << endl
     << "                       Comma-separated rate list for merging" << endl
     << "  --merge-metric LIST  Shortlist by tree,logtree,freq,subst,sites,alpha (union)" << endl
-    << "                       Default: freq for mAIC, tree,logtree otherwise" << endl
+    << "                       Default: freq for mAIC, tree,logtree for BIC and mAIC_stat_freq" << endl
     << "                       subst: exchangeabilities; sites: smallest combined site count" << endl
     << "  --rcluster NUM       Percentage of partition pairs for rcluster algorithm" << endl
     << "  --rclusterf NUM      Percentage of partition pairs for rclusterf algorithm" << endl
@@ -7180,6 +7181,7 @@ void Params::setDefault() {
     merge_rates = "1";
     partfinder_metrics.clear();
     marginal_lh_aic = false;
+    maic_missing = MaicMissingTaxa::Extend;
 
     sequence_type = nullptr;
     aln_output = nullptr;
