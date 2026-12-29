@@ -640,7 +640,7 @@ double PartitionModel::computeMarginalLhForPartitions(vector<int> &part_indices,
     // Mix the model columns in their original order, visiting contiguous patterns in each column.
     vector<double> partition_lh(nparts);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) if(maic_cache && tree->num_threads > 1)
+#pragma omp parallel for schedule(dynamic) if(tree->num_threads > 1)
 #endif
     for (int j = 0; j < nparts; j++) {
         Alignment *data_aln = tree->at(part_indices[j])->aln;
