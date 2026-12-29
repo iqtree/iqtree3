@@ -20,6 +20,9 @@
 #ifndef PARTITIONMODEL_H
 #define PARTITIONMODEL_H
 
+#include <map>
+#include <memory>
+
 #include "tree/phylosupertree.h"
 #include "tree/phylosuperhmm.h"
 #include "modelfactory.h"
@@ -133,7 +136,7 @@ public:
      @param remove_empty_seq whether remove empty sequences when partition model estimation
      @return marginal log-likelihood summed across data type groups
      */
-    virtual double computeMarginalLh(bool remove_empty_seq);
+    double computeMarginalLh(bool remove_empty_seq, MaicMissingTaxa method) override;
 
     /**
      compute the marginal log-likelihood for a subset of partitions.
@@ -142,10 +145,11 @@ public:
      @param remove_empty_seq whether remove empty sequences when partition model estimation
      @return marginal log-likelihood for the given partitions
      */
-    double computeMarginalLhForPartitions(vector<int> &part_indices, bool remove_empty_seq);
+    double computeMarginalLhForPartitions(vector<int> &part_indices, bool remove_empty_seq,
+                                          MaicMissingTaxa method);
 
     // mAIC merge-phase cache (all set by PartitionFinder; nullptr = caching off, original path).
-    // maic_cache : per-(data block, class block) site-lh columns, keyed "data\x01class".
+    // maic_cache : site-likelihood columns keyed by "<data partition>\x01<model partition>".
     // maic_blocks: only columns whose both blocks are in here (current-scheme blocks) are cached;
     //              candidate merged blocks aren't, so their columns are computed but not stored.
     map<string, vector<double> > *maic_cache = nullptr;
